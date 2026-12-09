@@ -1,0 +1,6 @@
+{
+  "name": "Harmonix",
+  "description": "Responsive modern web music player with Spotify-grade 320 kbps Hi-Fi streaming, 5-band studio EQ, volume normalization, and offline caching.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
