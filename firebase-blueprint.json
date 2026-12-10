@@ -1,0 +1,47 @@
+{
+  "entities": {
+    "Playlist": {
+      "title": "Playlist",
+      "description": "User created custom playlist",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 300 },
+        "coverImage": { "type": "string", "maxLength": 500 },
+        "trackIds": { "type": "array" },
+        "isPublic": { "type": "boolean" },
+        "containsExternalSources": { "type": "boolean" },
+        "createdAt": { "type": "number" },
+        "userId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "name", "trackIds", "userId", "createdAt"]
+    },
+    "LikedTrack": {
+      "title": "LikedTrack",
+      "description": "User liked song bookmark",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 150 },
+        "artist": { "type": "string", "maxLength": 150 },
+        "album": { "type": "string", "maxLength": 150 },
+        "artwork": { "type": "string", "maxLength": 500 },
+        "duration": { "type": "number" },
+        "streamUrl": { "type": "string", "maxLength": 500 },
+        "userId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "title", "artist", "userId"]
+    }
+  },
+  "firestore": {
+    "/playlists/{playlistId}": {
+      "schema": "Playlist",
+      "description": "Public or private user playlists collection"
+    },
+    "/users/{userId}/likedSongs/{songId}": {
+      "schema": "LikedTrack",
+      "description": "User liked songs subcollection"
+    }
+  }
+}

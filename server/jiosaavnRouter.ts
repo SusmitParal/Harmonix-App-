@@ -114,6 +114,8 @@ async function callJioSaavnApi(params: Record<string, string>, cookieLang = 'hin
       signal: controller.signal,
       headers: {
         ...SAAVN_HEADERS,
+        'X-Forwarded-For': '49.36.0.1',
+        'X-Real-IP': '49.36.0.1',
         Cookie: `L=${encodeURIComponent(cookieLang)}`,
       },
     });

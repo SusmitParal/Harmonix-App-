@@ -1,8 +1,13 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { jiosaavnRouter } from './server/jiosaavnRouter.ts';
+import { multiCatalogRouter } from './server/multiCatalogRouter.ts';
+import { attachPartySyncWebSocket } from './server/partySyncWs.ts';
+import { roomsRouter } from './server/roomsRouter.ts';
+import { streamRouter } from './server/streamRouter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,10 +16,19 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json());
+  app.use(express.json({ limit: '2mb' }));
 
   // Built-in, always-available JioSaavn API bridge (full-length tracks only)
   app.use('/api/jiosaavn', jiosaavnRouter);
+
+  // Federated multi-endpoint catalog hub (JioSaavn Global+IN, iTunes-seeded, Audius v1, SoundCloud v2, Archive)
+  app.use('/api/catalog', multiCatalogRouter);
+
+  // CORS-safe audio proxy (/api/proxy-stream) & cached stream resolver (/api/yt-stream)
+  app.use('/api', streamRouter);
+
+  // Real-time Play Together server-authoritative rooms (/api/rooms/* + SSE)
+  app.use('/api/rooms', roomsRouter);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -31,8 +45,11 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Harmonix server listening on http://0.0.0.0:${PORT}`);
+  const httpServer = http.createServer(app);
+  attachPartySyncWebSocket(httpServer);
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Harmonix server listening on http://0.0.0.0:${PORT} (WebSocket /ws/party-sync ready)`);
   });
 }
 

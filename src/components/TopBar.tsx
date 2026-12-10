@@ -1,87 +1,73 @@
-import React from 'react';
-import { AudioLines, Menu, QrCode, Settings } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Menu, QrCode, Settings } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
+import { partySyncService } from '../services/partySyncService';
 
 export const TopBar: React.FC = () => {
   const {
     setIsMenuDrawerOpen,
-    setIsQrModalOpen,
+    setIsPartySyncOpen,
     setIsSettingsModalOpen,
-    setActiveTab,
-    audioQuality,
-    setIsFullScreenPlayerOpen,
+    setView,
   } = usePlayer();
 
-  const badgeLabel =
-    audioQuality === '160k'
-      ? 'HIGH 160K'
-      : audioQuality === 'lossless'
-      ? 'MASTER HI-FI'
-      : 'HI-FI 320K';
+  const [partyInRoom, setPartyInRoom] = useState(false);
+
+  useEffect(() => {
+    return partySyncService.subscribe((snap) => {
+      setPartyInRoom(snap.inRoom);
+    });
+  }, []);
 
   return (
-    <header className="sticky top-0 z-30 h-14 bg-[#0d0f15]/90 backdrop-blur-md border-b border-white/5 px-4 flex items-center justify-between transition-colors">
+    <header className="sticky top-0 z-30 h-16 bg-white/60 dark:bg-[#0f0518]/40 backdrop-blur-2xl border-b border-[#B2EBF2] dark:border-white/10 px-4 flex items-center justify-between transition-colors">
       {/* Left: Hamburger Drawer Trigger */}
-      <div className="flex items-center">
-        <button
-          onClick={() => setIsMenuDrawerOpen(true)}
-          className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-300 hover:text-white transition-colors active:scale-95"
-          aria-label="Open Menu Drawer"
-        >
-          <Menu className="w-5 h-5" />
-        </button>
-      </div>
+      <button
+        onClick={() => setIsMenuDrawerOpen(true)}
+        className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#004D40] dark:text-white/85 hover:bg-black/5 dark:hover:bg-white/10 transition-colors active:scale-95"
+        aria-label="Open Navigation Menu"
+      >
+        <Menu className="w-5 h-5" />
+      </button>
 
-      {/* Center: Brand Wordmark with HI-FI 320K Badge */}
-      <div className="flex items-center gap-2">
-        <button
-          onClick={() => setActiveTab('home')}
-          className="text-lg font-bold tracking-tight text-white flex items-center gap-1.5 focus:outline-none"
-        >
-          <span className="bg-gradient-to-r from-violet-400 via-purple-300 to-indigo-300 bg-clip-text text-transparent font-extrabold">
-            Harmonix
-          </span>
-        </button>
+      {/* Center: HARMONIX Wordmark & Hi-Fi Stereo Subtitle */}
+      <button
+        onClick={() => setView('home')}
+        className="flex flex-col items-center justify-center leading-none focus:outline-none group"
+      >
+        <span className="text-lg font-black tracking-[0.22em] bg-gradient-to-r from-[#004D40] via-[#26c6da] to-[#00796B] dark:from-[#d946ef] dark:via-white dark:to-[#22d3ee] bg-clip-text text-transparent">
+          HARMONIX
+        </span>
+        <span className="text-[10px] font-semibold tracking-widest uppercase text-[#004D40]/65 dark:text-[#22d3ee]/80 mt-0.5">
+          Hi-Fi Stereo
+        </span>
+      </button>
 
-        {/* Hi-Fi Audio Quality Badge */}
-        <button
-          onClick={() => setIsFullScreenPlayerOpen(true)}
-          className="px-2 py-0.5 text-[10px] font-semibold tracking-wider text-violet-300 bg-violet-950/80 border border-violet-500/30 rounded-full flex items-center gap-1 hover:border-violet-400 transition-all active:scale-95 shadow-sm shadow-violet-900/40"
-          title="Studio Audio Engine Active - Tap to Open Equalizer & Quality"
-        >
-          <AudioLines className="w-2.5 h-2.5 text-violet-400" />
-          <span>{badgeLabel}</span>
-        </button>
-      </div>
-
-      {/* Right: Actions (QR Code, Settings, G Profile Badge) */}
+      {/* Right: Party Sync QR Button + Settings Button */}
       <div className="flex items-center gap-1">
         <button
-          onClick={() => setIsQrModalOpen(true)}
-          className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-300 hover:text-white transition-colors active:scale-95"
-          aria-label="Share Track QR Code"
-          title="Share via QR Code"
+          onClick={() => setIsPartySyncOpen(true)}
+          className={`relative min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition-colors active:scale-95 ${
+            partyInRoom
+              ? 'bg-[#26c6da]/20 dark:bg-[#d946ef]/20 text-[#00796B] dark:text-[#22d3ee]'
+              : 'text-[#004D40] dark:text-white/85 hover:bg-black/5 dark:hover:bg-white/10'
+          }`}
+          aria-label="Open Party Sync Multi-Phone Loudspeaker"
+          title="Party Sync (Multi-Phone Loudspeaker)"
         >
-          <QrCode className="w-4 h-4" />
+          <QrCode className="w-5 h-5" />
+          {partyInRoom && (
+            <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399] animate-pulse" />
+          )}
         </button>
 
         <button
           onClick={() => setIsSettingsModalOpen(true)}
-          className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-300 hover:text-white transition-colors active:scale-95"
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#004D40] dark:text-white/85 hover:bg-black/5 dark:hover:bg-white/10 transition-colors active:scale-95"
           aria-label="Settings"
-          title="Audio Engine & Service Settings"
+          title="Audio & Offline Settings"
         >
-          <Settings className="w-4 h-4" />
-        </button>
-
-        {/* Circular "G" Profile Badge */}
-        <button
-          onClick={() => setActiveTab('profile')}
-          className="ml-1 w-8 h-8 rounded-full bg-gradient-to-br from-violet-600 to-indigo-700 text-white font-bold text-xs flex items-center justify-center shadow-md shadow-violet-900/30 border border-violet-400/40 hover:ring-2 hover:ring-violet-400/50 transition-all active:scale-95"
-          aria-label="User Profile"
-          title="Harmonix Member Profile"
-        >
-          G
+          <Settings className="w-5 h-5" />
         </button>
       </div>
     </header>

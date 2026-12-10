@@ -58,7 +58,29 @@ export function isFullLengthStreamUrl(url: string): boolean {
   if (!url || typeof url !== 'string') return false;
   if (url.includes('preview.saavncdn.com')) return false;
   if (/_p\.mp4/i.test(url)) return false;
-  return url.startsWith('http://') || url.startsWith('https://') || url.startsWith('blob:');
+  if (url.startsWith('blob:') || url.startsWith('/api/')) return true;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.endsWith('.saavncdn.com') ||
+      host === 'saavncdn.com' ||
+      host.endsWith('.sndcdn.com') ||
+      host === 'sndcdn.com' ||
+      host.endsWith('.audius.co') ||
+      host === 'audius.co' ||
+      /audius/i.test(host) ||
+      host.endsWith('.hearthis.at') ||
+      host === 'hearthis.at' ||
+      host.endsWith('.hearthis.app') ||
+      host === 'hearthis.app' ||
+      host.endsWith('.archive.org') ||
+      host === 'archive.org'
+    );
+  } catch {
+    return false;
+  }
 }
 
 // Verified full-length JioSaavn catalog (all tracks >= 147s, 320 kbps AAC/MP4, zero 30s previews)
@@ -486,39 +508,76 @@ class MusicApiService {
   }
 
   /**
-   * Search full-length songs via JioSaavn endpoints (strictly filters out < 61s previews)
+   * Search full-length songs across federated multi-endpoint catalog
+   * (JioSaavn Global+IN, iTunes-seeded Hollywood bridge, Audius v1, HearThis.at, SoundCloud v2, Archive.org)
    */
-  public async search(query: string): Promise<Track[]> {
+  public async searchPaged(query: string, page = 1): Promise<{ tracks: Track[]; hasMore: boolean }> {
     const q = query.trim();
-    if (!q) return [];
+    if (!q) return { tracks: [], hasMore: false };
 
     try {
-      const apiData = await this.fetchWithFallback<any>(
-        `/search/songs?query=${encodeURIComponent(q)}&limit=25`
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      const res = await fetch(
+        `/api/catalog/search?query=${encodeURIComponent(q)}&limit=65&page=${page}`,
+        {
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
+        }
       );
-      const rawResults = apiData?.data?.results || apiData?.results || [];
-      if (Array.isArray(rawResults) && rawResults.length > 0) {
-        const fullLengthTracks = rawResults
-          .map((item: any) => this.mapApiSongToTrack(item))
-          .filter((t: Track | null): t is Track => t !== null);
+      clearTimeout(timeoutId);
 
-        if (fullLengthTracks.length > 0) {
-          return fullLengthTracks;
+      if (res.ok) {
+        const data = await res.json();
+        const tracks = Array.isArray(data?.results) ? (data.results as Track[]) : [];
+        const verified = tracks.filter(
+          (t) => t && t.duration >= MIN_FULL_LENGTH_DURATION_SEC && isFullLengthStreamUrl(t.streamUrl)
+        );
+        if (verified.length > 0) {
+          return { tracks: verified, hasMore: Boolean(data?.hasMore) };
         }
       }
     } catch {
-      // Fall back to curated full-length catalog
+      // Fall back to direct JioSaavn chain
     }
 
-    const qLower = q.toLowerCase();
-    return CURATED_CATALOG.filter(
-      (t) =>
-        t.duration >= MIN_FULL_LENGTH_DURATION_SEC &&
-        (t.title.toLowerCase().includes(qLower) ||
-          t.artist.toLowerCase().includes(qLower) ||
-          t.album.toLowerCase().includes(qLower) ||
-          t.genre?.toLowerCase().includes(qLower))
-    );
+    if (page === 1) {
+      try {
+        const apiData = await this.fetchWithFallback<any>(
+          `/search/songs?query=${encodeURIComponent(q)}&limit=30`
+        );
+        const rawResults = apiData?.data?.results || apiData?.results || [];
+        if (Array.isArray(rawResults) && rawResults.length > 0) {
+          const fullLengthTracks = rawResults
+            .map((item: any) => this.mapApiSongToTrack(item))
+            .filter((t: Track | null): t is Track => t !== null);
+
+          if (fullLengthTracks.length > 0) {
+            return { tracks: fullLengthTracks, hasMore: false };
+          }
+        }
+      } catch {
+        // Fall back to curated full-length catalog
+      }
+
+      const qLower = q.toLowerCase();
+      const localMatches = CURATED_CATALOG.filter(
+        (t) =>
+          t.duration >= MIN_FULL_LENGTH_DURATION_SEC &&
+          (t.title.toLowerCase().includes(qLower) ||
+            t.artist.toLowerCase().includes(qLower) ||
+            t.album.toLowerCase().includes(qLower) ||
+            t.genre?.toLowerCase().includes(qLower))
+      );
+      return { tracks: localMatches, hasMore: false };
+    }
+
+    return { tracks: [], hasMore: false };
+  }
+
+  public async search(query: string, page = 1): Promise<Track[]> {
+    const { tracks } = await this.searchPaged(query, page);
+    return tracks;
   }
 
   /**
@@ -604,6 +663,25 @@ class MusicApiService {
   /**
    * Home shelves getters (full-length tracks only)
    */
+  public async getHollywoodTrendingTracks(): Promise<Track[]> {
+    try {
+      const res = await fetch('/api/catalog/hollywood-trending', {
+        signal: AbortSignal.timeout(9000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const list = Array.isArray(data?.results) ? (data.results as Track[]) : [];
+        const valid = list.filter(
+          (t) => t && t.duration >= MIN_FULL_LENGTH_DURATION_SEC && isFullLengthStreamUrl(t.streamUrl)
+        );
+        if (valid.length >= 5) return valid;
+      }
+    } catch {
+      // Fallback below
+    }
+    return this.search('Taylor Swift Billie Eilish Alan Walker');
+  }
+
   public async getTrendingTracks(): Promise<Track[]> {
     try {
       const apiData = await this.fetchWithFallback<any>('/modules?language=hindi,english');
@@ -634,7 +712,7 @@ class MusicApiService {
 
   public async getElectronicMasterTracks(): Promise<Track[]> {
     try {
-      const results = await this.search('The Weeknd');
+      const results = await this.search('Alan Walker');
       if (results.length >= 4) return results.slice(0, 10);
     } catch {
       // Fallback
@@ -649,7 +727,7 @@ class MusicApiService {
 
   public async getChillLofiTracks(): Promise<Track[]> {
     try {
-      const results = await this.search('lofi chill beats');
+      const results = await this.search('Billie Eilish');
       if (results.length >= 3) return results.slice(0, 10);
     } catch {
       // Fallback
@@ -659,13 +737,67 @@ class MusicApiService {
 
   public async getAcousticVocalTracks(): Promise<Track[]> {
     try {
-      const results = await this.search('acoustic unplugged');
+      const results = await this.search('Taylor Swift');
       if (results.length >= 3) return results.slice(0, 10);
     } catch {
       // Fallback
     }
     return CURATED_CATALOG.filter((t) => t.genre?.includes('Acoustic') || t.genre?.includes('Instrumental'));
   }
+
+  /**
+   * Alias used by PlaylistGenerator, MoodMixer, and PlayTogetherTab
+   */
+  public async searchTracks(query: string): Promise<Track[]> {
+    return this.search(query);
+  }
+}
+
+export function normalizeTrackIdentity(title: string, artist: string): string {
+  const cleanTitle = (title || '')
+    .replace(/\s*[\(\[].*?[\)\]]/g, '')
+    .replace(/[^\w\s]/g, '')
+    .toLowerCase()
+    .trim();
+  const primaryArtist = (artist || '')
+    .split(',')[0]
+    .replace(/[^\w\s]/g, '')
+    .toLowerCase()
+    .trim();
+  return `${cleanTitle}::${primaryArtist}`;
+}
+
+/**
+ * Strict Home Deduplication & 5-Track Minimum Rule:
+ * Ensures zero duplicate tracks appear anywhere across Home shelves,
+ * and drops any shelf with fewer than 5 unique tracks.
+ */
+export function filterHomeSongs(
+  shelves: Array<{ id: string; title: string; subtitle: string; tracks: Track[] }>
+): Array<{ id: string; title: string; subtitle: string; tracks: Track[] }> {
+  const seenKeys = new Set<string>();
+  const result: Array<{ id: string; title: string; subtitle: string; tracks: Track[] }> = [];
+
+  for (const shelf of shelves) {
+    const uniqueTracks: Track[] = [];
+    for (const t of shelf.tracks) {
+      const key = normalizeTrackIdentity(t.title, t.artist);
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        uniqueTracks.push(t);
+      }
+    }
+    if (uniqueTracks.length >= 5) {
+      result.push({
+        ...shelf,
+        tracks: uniqueTracks,
+      });
+    }
+  }
+
+  return result;
 }
 
 export const musicApiService = new MusicApiService();
+export const searchTracks = (query: string) => musicApiService.searchTracks(query);
+

@@ -1,0 +1,63 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidPlaylist(data) {
+      return data.keys().hasAll(['id', 'name', 'trackIds', 'userId', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'name', 'description', 'coverImage', 'trackIds', 'isPublic', 'containsExternalSources', 'createdAt', 'userId']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+        (!data.keys().has('description') || (data.description is string && data.description.size() <= 300)) &&
+        (!data.keys().has('coverImage') || (data.coverImage is string && data.coverImage.size() <= 500)) &&
+        data.trackIds is list && data.trackIds.size() <= 500 &&
+        data.userId is string && data.userId == request.auth.uid &&
+        data.createdAt is number;
+    }
+
+    function isValidLikedTrack(data) {
+      return data.keys().hasAll(['id', 'title', 'artist', 'userId']) &&
+        data.keys().hasOnly(['id', 'title', 'artist', 'album', 'artwork', 'duration', 'streamUrl', 'userId']) &&
+        isValidId(data.id) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 150 &&
+        data.artist is string && data.artist.size() > 0 && data.artist.size() <= 150 &&
+        (!data.keys().has('album') || (data.album is string && data.album.size() <= 150)) &&
+        (!data.keys().has('artwork') || (data.artwork is string && data.artwork.size() <= 500)) &&
+        (!data.keys().has('duration') || data.duration is number) &&
+        (!data.keys().has('streamUrl') || (data.streamUrl is string && data.streamUrl.size() <= 500)) &&
+        data.userId is string && data.userId == request.auth.uid;
+    }
+
+    match /playlists/{playlistId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidId(playlistId) && isValidPlaylist(request.resource.data);
+      allow update: if isSignedIn() && isValidId(playlistId) && isValidPlaylist(request.resource.data) &&
+        resource.data.userId == request.auth.uid &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    match /users/{userId}/likedSongs/{songId} {
+      allow read, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(songId) && isValidLikedTrack(request.resource.data);
+      allow update: if isOwner(userId) && isValidId(songId) && isValidLikedTrack(request.resource.data) &&
+        request.resource.data.userId == resource.data.userId;
+      allow delete: if isOwner(userId);
+    }
+  }
+}

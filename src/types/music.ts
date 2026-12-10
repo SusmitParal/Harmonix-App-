@@ -1,5 +1,17 @@
 export type NormalizationLevel = 'quiet' | 'normal' | 'loud';
 export type AudioQualityTier = 'auto' | '160k' | '320k' | 'lossless';
+export type ThemeMode = 'dark' | 'light';
+
+export type AppView =
+  | 'home'
+  | 'search'
+  | 'library'
+  | 'settings'
+  | 'downloads'
+  | 'play-together'
+  | 'history'
+  | 'generator'
+  | 'mood-mixer';
 
 export interface Track {
   id: string;
@@ -12,9 +24,11 @@ export interface Track {
   genre?: string;
   year?: number;
   bitrate?: string;
+  language?: 'hindi' | 'english' | string;
   isLiked?: boolean;
   isCached?: boolean;
   cachedAt?: number;
+  isExternal?: boolean;
   lyrics?: string[];
 }
 
@@ -24,6 +38,9 @@ export interface Playlist {
   description: string;
   coverImage: string;
   trackIds: string[];
+  tracks?: Track[];
+  isPublic?: boolean;
+  containsExternalSources?: boolean;
   createdAt: number;
 }
 
@@ -32,7 +49,8 @@ export interface EqSettings {
   band230: number; // 230 Hz Warmth / Low-Mid (dB, -12 to +12)
   band910: number; // 910 Hz Vocal Core / Mid (dB, -12 to +12)
   band3600: number; // 3.6 kHz Presence / Clarity (dB, -12 to +12)
-  band12000: number; // 12 kHz Air / Sparkle High Shelf (dB, -12 to +12)
+  band8000: number; // 8 kHz Brilliance (dB, -12 to +12)
+  band14000: number; // 14 kHz Air / Sparkle High Shelf (dB, -12 to +12)
   presetName: string;
 }
 
@@ -40,6 +58,9 @@ export interface AudioMasterSettings {
   normalizeVolume: boolean;
   normalizationLevel: NormalizationLevel;
   limiterEnabled: boolean;
+  tubeSaturation: boolean;
+  subBassExciter: number; // 0 to 100
+  trebleExciter: number; // 0 to 100
 }
 
 export interface AudioPreferences {
@@ -52,10 +73,13 @@ export interface AudioPreferences {
   customApiEndpoint?: string;
 }
 
-export interface CachedTrackRecord {
+export interface CachedSongRecord {
   id: string;
-  blob: Blob;
-  track: Track;
-  sizeBytes: number;
+  audioData: ArrayBuffer;
+  song: Track;
   savedAt: number;
+  isPermanent: 0 | 1; // 1 = permanent Download / Liked, 0 = 2-track transient pre-cache buffer
+  sizeBytes: number;
 }
+
+export type SpeakerRole = 'left' | 'right' | 'center' | 'sub';
