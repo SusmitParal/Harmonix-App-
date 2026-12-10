@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AudioLines,
   Database,
+  Infinity as InfinityIcon,
   Moon,
   Sun,
   Trash2,
@@ -22,6 +24,10 @@ export const SettingsModal: React.FC = () => {
     refreshCachedTracks,
     audioQuality,
     setAudioQuality,
+    autopilotEnabled,
+    setAutopilotEnabled,
+    endlessQueueEnabled,
+    setEndlessQueueEnabled,
   } = usePlayer();
 
   const [cacheStats, setCacheStats] = useState<{ trackCount: number; totalMB: string }>({
@@ -91,6 +97,68 @@ export const SettingsModal: React.FC = () => {
               className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-[#26c6da] to-[#00897B] dark:from-[#d946ef] dark:to-[#22d3ee]"
             >
               Switch Theme
+            </button>
+          </div>
+
+          {/* Adaptive Sound Autopilot Switch */}
+          <div className="p-3.5 rounded-2xl border bg-[#E0F7F9]/60 dark:bg-white/5 border-[#B2EBF2] dark:border-white/10 flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AudioLines className="w-4 h-4 text-[#00897B] dark:text-[#22d3ee] shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold">Adaptive Sound Autopilot</p>
+                <p className="text-[11px] opacity-75 leading-snug mt-0.5">
+                  Automatically balances 6-Band EQ, mastering, and buffer stability for each track
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autopilotEnabled}
+              aria-label="Adaptive Sound Autopilot"
+              onClick={() => setAutopilotEnabled(!autopilotEnabled)}
+              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                autopilotEnabled
+                  ? 'bg-gradient-to-r from-[#26c6da] to-[#00897B] dark:from-[#d946ef] dark:to-[#22d3ee]'
+                  : 'bg-black/20 dark:bg-white/15'
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                  autopilotEnabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Endless Queue Autoplay Switch */}
+          <div className="p-3.5 rounded-2xl border bg-[#E0F7F9]/60 dark:bg-white/5 border-[#B2EBF2] dark:border-white/10 flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <InfinityIcon className="w-4 h-4 text-[#00897B] dark:text-[#22d3ee] shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold">Endless Queue Autoplay</p>
+                <p className="text-[11px] opacity-75 leading-snug mt-0.5">
+                  Keep playing similar tracks automatically when your queue ends
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={endlessQueueEnabled}
+              aria-label="Endless Queue Autoplay"
+              onClick={() => setEndlessQueueEnabled(!endlessQueueEnabled)}
+              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                endlessQueueEnabled
+                  ? 'bg-gradient-to-r from-[#26c6da] to-[#00897B] dark:from-[#d946ef] dark:to-[#22d3ee]'
+                  : 'bg-black/20 dark:bg-white/15'
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                  endlessQueueEnabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
             </button>
           </div>
 

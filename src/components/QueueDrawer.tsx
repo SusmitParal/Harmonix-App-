@@ -3,10 +3,12 @@ import {
   ArrowDown,
   ArrowUp,
   AudioLines,
+  Infinity as InfinityIcon,
   ListEnd,
   ListMusic,
   Loader2,
   Plus,
+  Radio,
   Repeat,
   Repeat1,
   Search,
@@ -48,6 +50,10 @@ export const QueueDrawer: React.FC = () => {
     moveUpNextItem,
     jumpToUpNext,
     reshuffleUpNext,
+    endlessQueueEnabled,
+    toggleEndlessQueue,
+    isLoadingAutoplay,
+    loadMoreAutoplay,
   } = usePlayer();
 
   const [showQuickAdd, setShowQuickAdd] = useState(false);
@@ -55,10 +61,20 @@ export const QueueDrawer: React.FC = () => {
   const [quickResults, setQuickResults] = useState<Track[]>([]);
   const [isSearching, setIsSearching] = useState(false);
 
-  const upNextTracks = useMemo(() => {
+  const upNextWithOffsets = useMemo(() => {
     const start = Math.max(0, queueIndex + 1);
-    return queue.slice(start, start + 60);
+    return queue.slice(start, start + 60).map((track, offset) => ({ track, offset }));
   }, [queue, queueIndex]);
+
+  const contextUpNext = useMemo(
+    () => upNextWithOffsets.filter((item) => !item.track.isAutoplay),
+    [upNextWithOffsets]
+  );
+
+  const autoplayUpNext = useMemo(
+    () => upNextWithOffsets.filter((item) => Boolean(item.track.isAutoplay)),
+    [upNextWithOffsets]
+  );
 
   const handleQuickSearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,13 +111,28 @@ export const QueueDrawer: React.FC = () => {
               <h2 className="text-base font-extrabold tracking-tight leading-none">Queue</h2>
               <p className="text-[11px] opacity-65 truncate mt-1">
                 {priorityQueue.length > 0
-                  ? `${priorityQueue.length} queued · ${upNextTracks.length} up next`
-                  : `${upNextTracks.length} tracks up next`}
+                  ? `${priorityQueue.length} queued · ${upNextWithOffsets.length} up next`
+                  : endlessQueueEnabled && repeatMode === 'off'
+                    ? `${upNextWithOffsets.length} up next · Endless Autoplay`
+                    : `${upNextWithOffsets.length} tracks up next`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              onClick={toggleEndlessQueue}
+              className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition-colors ${
+                endlessQueueEnabled
+                  ? 'bg-[#26c6da]/20 dark:bg-[#22d3ee]/20 text-[#00796B] dark:text-[#22d3ee]'
+                  : 'opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10'
+              }`}
+              aria-label={endlessQueueEnabled ? 'Turn Endless Autoplay Off' : 'Turn Endless Autoplay On'}
+              title={endlessQueueEnabled ? 'Endless Autoplay On' : 'Endless Autoplay Off'}
+            >
+              <InfinityIcon className="w-4 h-4" />
+            </button>
+
             <button
               onClick={toggleShuffle}
               className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition-colors ${
@@ -324,34 +355,30 @@ export const QueueDrawer: React.FC = () => {
           </section>
 
           {/* 3. NEXT UP (Context Queue — Shuffled or Linear Order) */}
-          <section className="space-y-2.5 pb-4">
-            <div className="flex items-center justify-between gap-2 px-1">
-              <div className="min-w-0">
-                <h3 className="text-xs font-bold tracking-wide truncate">
-                  Next from: {queueSourceLabel}
-                </h3>
-                <p className="text-[11px] opacity-60">
-                  {isShuffled ? 'Shuffled without repeats' : 'Original track order'}
-                </p>
+          {contextUpNext.length > 0 && (
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <div className="min-w-0">
+                  <h3 className="text-xs font-bold tracking-wide truncate">
+                    Next from: {queueSourceLabel}
+                  </h3>
+                  <p className="text-[11px] opacity-60">
+                    {isShuffled ? 'Shuffled without repeats' : 'Original track order'}
+                  </p>
+                </div>
+
+                <button
+                  onClick={reshuffleUpNext}
+                  className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold border border-[#B2EBF2] dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                  title="Shuffle upcoming tracks"
+                >
+                  <Shuffle className="w-3 h-3 text-[#26c6da] dark:text-[#d946ef]" />
+                  <span>{isShuffled ? 'Reshuffle' : 'Shuffle Up Next'}</span>
+                </button>
               </div>
 
-              <button
-                onClick={reshuffleUpNext}
-                className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold border border-[#B2EBF2] dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-1.5 shrink-0 whitespace-nowrap"
-                title="Shuffle upcoming tracks"
-              >
-                <Shuffle className="w-3 h-3 text-[#26c6da] dark:text-[#d946ef]" />
-                <span>{isShuffled ? 'Reshuffle' : 'Shuffle Up Next'}</span>
-              </button>
-            </div>
-
-            {upNextTracks.length === 0 ? (
-              <p className="text-xs opacity-60 px-1 py-3">
-                End of current list — auto-recommendations will keep playing seamlessly.
-              </p>
-            ) : (
               <div className="divide-y divide-[#B2EBF2]/40 dark:divide-white/10">
-                {upNextTracks.map((track, offset) => (
+                {contextUpNext.map(({ track, offset }) => (
                   <div
                     key={`un_${track.id}_${offset}`}
                     onClick={() => jumpToUpNext(offset)}
@@ -400,7 +427,7 @@ export const QueueDrawer: React.FC = () => {
                           e.stopPropagation();
                           moveUpNextItem(offset, offset + 1);
                         }}
-                        disabled={offset === upNextTracks.length - 1}
+                        disabled={offset === upNextWithOffsets.length - 1}
                         className="min-h-[36px] min-w-[28px] flex items-center justify-center rounded-lg opacity-60 hover:opacity-100 disabled:opacity-20"
                         aria-label="Move down"
                       >
@@ -420,6 +447,119 @@ export const QueueDrawer: React.FC = () => {
                   </div>
                 ))}
               </div>
+            </section>
+          )}
+
+          {/* 4. NEVER-ENDING AUTOPLAY RADIO (Spotify-style Infinite Recommendations) */}
+          <section className="space-y-2.5 pb-4">
+            <div className="p-3 rounded-2xl border border-[#B2EBF2] dark:border-white/15 bg-[#E0F7F9]/60 dark:bg-white/5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-[#26c6da]/20 dark:bg-[#22d3ee]/20 text-[#00796B] dark:text-[#22d3ee] flex items-center justify-center shrink-0">
+                  <Radio className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold truncate">Autoplay · Endless Queue</p>
+                  <p className="text-[11px] opacity-70 truncate">
+                    {repeatMode !== 'off'
+                      ? `Repeat ${repeatMode === 'one' ? 'song' : 'all'} active`
+                      : endlessQueueEnabled
+                        ? 'Continuously adds similar songs'
+                        : 'Paused · Stops at queue end'}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={endlessQueueEnabled}
+                aria-label="Toggle Endless Autoplay"
+                onClick={toggleEndlessQueue}
+                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  endlessQueueEnabled
+                    ? 'bg-gradient-to-r from-[#26c6da] to-[#00897B] dark:from-[#d946ef] dark:to-[#22d3ee]'
+                    : 'bg-black/20 dark:bg-white/15'
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                    endlessQueueEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {endlessQueueEnabled && repeatMode === 'off' && (
+              <>
+                {autoplayUpNext.length > 0 && (
+                  <div className="divide-y divide-[#B2EBF2]/40 dark:divide-white/10">
+                    {autoplayUpNext.map(({ track, offset }) => (
+                      <div
+                        key={`ap_${track.id}_${offset}`}
+                        onClick={() => jumpToUpNext(offset)}
+                        className="py-2 px-1.5 flex items-center justify-between gap-2 hover:bg-black/5 dark:hover:bg-white/5 rounded-xl cursor-pointer transition-colors"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <img
+                            src={track.artwork}
+                            alt={track.title}
+                            referrerPolicy="no-referrer"
+                            className="w-10 h-10 rounded-lg object-cover shrink-0"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-semibold truncate">{track.title}</p>
+                            <p className="text-[11px] opacity-65 truncate">
+                              {track.artist} · {formatTime(track.duration)}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              addToQueue(track);
+                            }}
+                            className="min-h-[36px] min-w-[30px] flex items-center justify-center rounded-lg text-[#00897B] dark:text-[#22d3ee] opacity-80 hover:opacity-100"
+                            aria-label="Add to Next in Queue"
+                            title="Add to Queue"
+                          >
+                            <ListEnd className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeFromUpNext(offset);
+                            }}
+                            className="min-h-[36px] min-w-[28px] flex items-center justify-center rounded-lg opacity-55 hover:text-rose-500"
+                            aria-label="Remove from Autoplay"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  onClick={loadMoreAutoplay}
+                  disabled={isLoadingAutoplay}
+                  className="w-full py-2.5 rounded-xl border border-[#B2EBF2] dark:border-white/15 bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-xs font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                >
+                  {isLoadingAutoplay ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#26c6da] dark:text-[#22d3ee]" />
+                      <span>Adding similar songs...</span>
+                    </>
+                  ) : (
+                    <>
+                      <InfinityIcon className="w-3.5 h-3.5 text-[#00897B] dark:text-[#22d3ee]" />
+                      <span>Load More Similar Songs</span>
+                    </>
+                  )}
+                </button>
+              </>
             )}
           </section>
         </div>

@@ -58,6 +58,7 @@ export const FullScreenPlayer: React.FC = () => {
     eqSettings,
     updateEq,
     applyEqPreset,
+    resetAudioToBypass,
     masterSettings,
     updateMasterSettings,
     audioQuality,
@@ -430,7 +431,7 @@ export const FullScreenPlayer: React.FC = () => {
                   Presets
                 </span>
                 <button
-                  onClick={() => applyEqPreset('Flat')}
+                  onClick={resetAudioToBypass}
                   className="text-[11px] font-semibold opacity-75 hover:opacity-100 flex items-center gap-1"
                 >
                   <RotateCcw className="w-3 h-3" />

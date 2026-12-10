@@ -1,4 +1,5 @@
 import { Track } from '../types/music';
+import { adaptiveAudioEngine } from './adaptiveAudioEngine';
 import { audioEngine } from './audioEngine';
 import { offlineCache } from './offlineCache';
 
@@ -432,18 +433,21 @@ class PartySyncEngine {
     if (type === 'ROOM_JOINED') {
       const room = msg.state as PartyRoomState;
       const role = (msg.role as 'host' | 'guest') || 'guest';
+      const multiPhone = room.peers.length >= 2;
 
-      // Engage Party Mono Boost immediately during Party Sync sessions
-      audioEngine.setPartyMonoBoost(true);
+      // Automatically engage Party Mono Boost when 2+ phones are connected in Party Sync
+      audioEngine.setPartyMonoBoost(multiPhone);
 
       this.updateSnapshot({
         inRoom: true,
         peerId: String(msg.peerId || this.snapshot.peerId || ''),
         role,
         room,
-        partyMonoBoostActive: true,
+        partyMonoBoostActive: multiPhone,
         error: null,
-        statusMessage: `Synced in Room ${room.code} • Party Mono Boost Active`,
+        statusMessage: multiPhone
+          ? `Synced in Room ${room.code} • Party Mono Boost Active`
+          : `Room ${room.code} active • Waiting for phones to join`,
       });
 
       this.runFivePingNtpCalibration();
@@ -457,9 +461,23 @@ class PartySyncEngine {
     if (type === 'ROOM_STATE' || type === 'PEER_LEFT') {
       const room = msg.state as PartyRoomState;
       const amHost = room.hostPeerId === this.snapshot.peerId;
+      const multiPhone = room.peers.length >= 2;
+      const wasBoostActive = this.snapshot.partyMonoBoostActive;
+
+      if (multiPhone !== wasBoostActive) {
+        audioEngine.setPartyMonoBoost(multiPhone);
+        if (!multiPhone) {
+          adaptiveAudioEngine.reapplyCurrentTrackIfEnabled();
+        }
+      }
+
       this.updateSnapshot({
         room,
         role: amHost ? 'host' : 'guest',
+        partyMonoBoostActive: multiPhone,
+        statusMessage: multiPhone
+          ? `Synced in Room ${room.code} • Party Mono Boost Active`
+          : this.snapshot.statusMessage,
       });
 
       // Host: if relayMode is ON and track buffer is ready in RAM, relay to newly joined guests
@@ -1099,6 +1117,11 @@ class PartySyncEngine {
     if (restoreAudioEngine) {
       audioEngine.setPartyMonoBoost(false);
       audioEngine.setPlaybackRate(1.0);
+      if (adaptiveAudioEngine.isEnabled()) {
+        adaptiveAudioEngine.reapplyCurrentTrackIfEnabled();
+      } else {
+        audioEngine.restoreManualDspSettings();
+      }
     }
   }
 }

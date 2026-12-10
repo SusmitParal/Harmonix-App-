@@ -29,6 +29,7 @@ export interface Track {
   isCached?: boolean;
   cachedAt?: number;
   isExternal?: boolean;
+  isAutoplay?: boolean;
   lyrics?: string[];
 }
 

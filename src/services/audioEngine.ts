@@ -47,6 +47,12 @@ class StudioAudioEngine {
   private normalizerNode: DynamicsCompressorNode | null = null;
   private normalizerMakeupGain: GainNode | null = null;
   private headroomGain: GainNode | null = null;
+  private widthSplitter: ChannelSplitterNode | null = null;
+  private widthMerger: ChannelMergerNode | null = null;
+  private widthLtoL: GainNode | null = null;
+  private widthRtoL: GainNode | null = null;
+  private widthRtoR: GainNode | null = null;
+  private widthLtoR: GainNode | null = null;
   private monoSumGain: GainNode | null = null;
   private syncDelayNode: DelayNode | null = null;
   private limiterNode: DynamicsCompressorNode | null = null;
@@ -55,8 +61,12 @@ class StudioAudioEngine {
 
   private syncLatencyMs = 0;
   private partyMonoBoost = false;
+  private spatialWidth = 1.0; // 1.0 = pure native stereo (zero negative crosstalk)
+  private autopilotEngaged = false;
   private currentVolume = 0.85;
   private playbackRate = 1.0;
+  private downgradeBitrateForNetwork = false;
+  private appliedTubeSaturation: boolean | null = null;
 
   public eqSettings: EqSettings = this.loadEqSettings();
   public masterSettings: AudioMasterSettings = this.loadMasterSettings();
@@ -161,7 +171,7 @@ class StudioAudioEngine {
   }
 
   public isDspGraphActive(): boolean {
-    return this.webAudioAttached;
+    return this.webAudioAttached && this.needsWebAudioGraph();
   }
 
   private needsWebAudioGraph(): boolean {
@@ -181,7 +191,9 @@ class StudioAudioEngine {
       this.masterSettings.subBassExciter > 0 ||
       this.masterSettings.trebleExciter > 0 ||
       this.syncLatencyMs > 0 ||
-      this.partyMonoBoost
+      this.partyMonoBoost ||
+      Math.abs(this.spatialWidth - 1.0) > 0.02 ||
+      this.autopilotEngaged
     );
   }
 
@@ -201,7 +213,7 @@ class StudioAudioEngine {
 
     this.sourceNode = this.audioCtx.createMediaElementSource(this.audioElement);
 
-    // 6-Band Graphic EQ
+    // 6-Band Graphic EQ (smooth mastering Q = 0.65 prevents resonant ringing)
     this.filter60 = this.audioCtx.createBiquadFilter();
     this.filter60.type = 'lowshelf';
     this.filter60.frequency.value = 60;
@@ -209,22 +221,22 @@ class StudioAudioEngine {
     this.filter230 = this.audioCtx.createBiquadFilter();
     this.filter230.type = 'peaking';
     this.filter230.frequency.value = 230;
-    this.filter230.Q.value = 1.0;
+    this.filter230.Q.value = 0.65;
 
     this.filter910 = this.audioCtx.createBiquadFilter();
     this.filter910.type = 'peaking';
     this.filter910.frequency.value = 910;
-    this.filter910.Q.value = 1.0;
+    this.filter910.Q.value = 0.65;
 
     this.filter3600 = this.audioCtx.createBiquadFilter();
     this.filter3600.type = 'peaking';
     this.filter3600.frequency.value = 3600;
-    this.filter3600.Q.value = 1.0;
+    this.filter3600.Q.value = 0.65;
 
     this.filter8000 = this.audioCtx.createBiquadFilter();
     this.filter8000.type = 'peaking';
     this.filter8000.frequency.value = 8000;
-    this.filter8000.Q.value = 1.0;
+    this.filter8000.Q.value = 0.65;
 
     this.filter14000 = this.audioCtx.createBiquadFilter();
     this.filter14000.type = 'highshelf';
@@ -239,13 +251,23 @@ class StudioAudioEngine {
     this.trebleExciterFilter.type = 'highshelf';
     this.trebleExciterFilter.frequency.value = 10500;
 
-    // Tube Saturation WaveShaper
+    // Tube Saturation WaveShaper (null curve = true zero-resampling transparent bypass)
     this.tubeShaper = this.audioCtx.createWaveShaper();
-    this.tubeShaper.oversample = '2x';
+    this.tubeShaper.oversample = 'none';
+    this.tubeShaper.curve = null;
+    this.appliedTubeSaturation = false;
 
-    // Headroom Attenuation & Optional Party Mono Downmix Node
+    // Headroom Attenuation, Pure Native Stereo Matrix & Optional Party Mono Downmix
     this.headroomGain = this.audioCtx.createGain();
     this.headroomGain.gain.value = 1.0;
+
+    this.widthSplitter = this.audioCtx.createChannelSplitter(2);
+    this.widthMerger = this.audioCtx.createChannelMerger(2);
+    this.widthLtoL = this.audioCtx.createGain();
+    this.widthRtoL = this.audioCtx.createGain();
+    this.widthRtoR = this.audioCtx.createGain();
+    this.widthLtoR = this.audioCtx.createGain();
+    this.applySpatialWidthToNodes(0.03);
 
     this.monoSumGain = this.audioCtx.createGain();
     this.monoSumGain.gain.value = 1.0;
@@ -260,16 +282,16 @@ class StudioAudioEngine {
     this.syncDelayNode = this.audioCtx.createDelay(2.0);
     this.syncDelayNode.delayTime.value = this.syncLatencyMs / 1000;
 
-    // Soft-Knee Peak Limiter
+    // Transparent Soft-Knee Safety Limiter
     this.limiterNode = this.audioCtx.createDynamicsCompressor();
 
-    // Master Gain & Analyser
+    // Master Gain & High-Resolution 2048-FFT Analyser
     this.masterGain = this.audioCtx.createGain();
     this.masterGain.gain.value = this.currentVolume;
 
     this.analyserNode = this.audioCtx.createAnalyser();
-    this.analyserNode.fftSize = 128;
-    this.analyserNode.smoothingTimeConstant = 0.82;
+    this.analyserNode.fftSize = 2048;
+    this.analyserNode.smoothingTimeConstant = 0.78;
 
     // Connect chain
     this.sourceNode.connect(this.filter60);
@@ -282,7 +304,19 @@ class StudioAudioEngine {
     this.subBassFilter.connect(this.trebleExciterFilter);
     this.trebleExciterFilter.connect(this.tubeShaper);
     this.tubeShaper.connect(this.headroomGain);
-    this.headroomGain.connect(this.monoSumGain);
+
+    // Mid-Side Spatial Width Matrix -> Mono Sum / Stereo Pass
+    this.headroomGain.connect(this.widthSplitter);
+    this.widthSplitter.connect(this.widthLtoL, 0);
+    this.widthSplitter.connect(this.widthRtoL, 1);
+    this.widthSplitter.connect(this.widthRtoR, 1);
+    this.widthSplitter.connect(this.widthLtoR, 0);
+    this.widthLtoL.connect(this.widthMerger, 0, 0);
+    this.widthRtoL.connect(this.widthMerger, 0, 0);
+    this.widthRtoR.connect(this.widthMerger, 0, 1);
+    this.widthLtoR.connect(this.widthMerger, 0, 1);
+    this.widthMerger.connect(this.monoSumGain);
+
     this.monoSumGain.connect(this.normalizerNode);
     this.normalizerNode.connect(this.normalizerMakeupGain);
     this.normalizerMakeupGain.connect(this.syncDelayNode);
@@ -292,21 +326,33 @@ class StudioAudioEngine {
     this.analyserNode.connect(this.audioCtx.destination);
 
     this.webAudioAttached = true;
+    this.audioCtx.onstatechange = () => {
+      if (
+        this.audioCtx &&
+        this.audioCtx.state !== 'running' &&
+        this.audioCtx.state !== 'closed' &&
+        this.audioElement &&
+        !this.audioElement.paused &&
+        !this.audioElement.ended
+      ) {
+        this.audioCtx.resume().catch(() => {});
+      }
+    };
     this.applyEqValuesToNodes();
     this.applyMasteringParams();
   }
 
   public async ensureAudioContext(): Promise<void> {
-    if (this.audioCtx && this.audioCtx.state === 'suspended') {
-      await this.audioCtx.resume();
+    if (this.audioCtx && this.audioCtx.state !== 'running' && this.audioCtx.state !== 'closed') {
+      await this.audioCtx.resume().catch(() => {});
     }
   }
 
   /**
-   * Computes automatic master headroom attenuation whenever positive boosts exceed 0.5 dB
-   * to prevent digital clipping.
+   * Computes smooth master headroom compensation matching the active ramp timeConstant
+   * only when positive EQ/exciter boosts exceed +1.5 dB, avoiding gain wobble on gentle curves.
    */
-  private updateMasterHeadroom(): void {
+  private updateMasterHeadroom(timeConstSec = 0.2): void {
     if (!this.headroomGain || !this.audioCtx) return;
 
     const maxBoost = Math.max(
@@ -321,36 +367,60 @@ class StudioAudioEngine {
       (this.masterSettings.trebleExciter / 100) * 5
     );
 
-    const attenuationDb = maxBoost > 0.5 ? -(maxBoost * 0.65) : 0;
+    const attenuationDb = maxBoost > 1.5 ? -((maxBoost - 1.5) * 0.5) : 0;
     const linearGain = Math.pow(10, attenuationDb / 20);
-    this.headroomGain.gain.setTargetAtTime(Math.max(0.35, Math.min(1.0, linearGain)), this.audioCtx.currentTime, 0.04);
+    this.headroomGain.gain.setTargetAtTime(
+      Math.max(0.45, Math.min(1.0, linearGain)),
+      this.audioCtx.currentTime,
+      Math.max(0.04, timeConstSec)
+    );
   }
 
-  private createTubeCurve(enabled: boolean): Float32Array<ArrayBuffer> {
-    const samples = 1024;
+  private createTubeCurve(): Float32Array<ArrayBuffer> {
+    const samples = 2048;
     const curve = new Float32Array(new ArrayBuffer(samples * 4));
     for (let i = 0; i < samples; i++) {
       const x = (i * 2) / samples - 1;
-      if (!enabled) {
-        curve[i] = x;
-      } else {
-        // Warm subtle 2nd-order harmonic saturation without harsh clipping
-        curve[i] = Math.tanh(x * 1.45) / Math.tanh(1.45);
-      }
+      curve[i] = Math.tanh(x * 1.4) / Math.tanh(1.4);
     }
     return curve;
   }
 
-  private applyEqValuesToNodes(): void {
+  private applySpatialWidthToNodes(timeConstSec = 0.2): void {
+    if (!this.audioCtx || !this.widthLtoL || !this.widthRtoL || !this.widthRtoR || !this.widthLtoR) return;
+    const t = this.audioCtx.currentTime;
+    // Clamp upper width to 1.0 in normal stereo so AAC/MP3 Side (L-R) compression artifacts are never amplified
+    const w = this.partyMonoBoost ? 1.0 : Math.max(0.75, Math.min(1.0, this.spatialWidth));
+    const same = (1 + w) / 2;
+    const cross = (1 - w) / 2;
+    this.widthLtoL.gain.setTargetAtTime(same, t, timeConstSec);
+    this.widthRtoR.gain.setTargetAtTime(same, t, timeConstSec);
+    this.widthRtoL.gain.setTargetAtTime(cross, t, timeConstSec);
+    this.widthLtoR.gain.setTargetAtTime(cross, t, timeConstSec);
+  }
+
+  public setSpatialWidth(width: number, rampMs = 600): void {
+    this.spatialWidth = Math.max(0.75, Math.min(1.0, width));
+    if (Math.abs(this.spatialWidth - 1.0) > 0.02) {
+      this.ensureWebAudioGraph();
+    }
+    this.applySpatialWidthToNodes(Math.max(0.04, rampMs / 1000 / 3));
+  }
+
+  public getSpatialWidth(): number {
+    return this.spatialWidth;
+  }
+
+  private applyEqValuesToNodes(timeConstSec = 0.08): void {
     if (!this.audioCtx || !this.webAudioAttached) return;
     const t = this.audioCtx.currentTime;
-    if (this.filter60) this.filter60.gain.setTargetAtTime(this.eqSettings.band60, t, 0.04);
-    if (this.filter230) this.filter230.gain.setTargetAtTime(this.eqSettings.band230, t, 0.04);
-    if (this.filter910) this.filter910.gain.setTargetAtTime(this.eqSettings.band910, t, 0.04);
-    if (this.filter3600) this.filter3600.gain.setTargetAtTime(this.eqSettings.band3600, t, 0.04);
-    if (this.filter8000) this.filter8000.gain.setTargetAtTime(this.eqSettings.band8000, t, 0.04);
-    if (this.filter14000) this.filter14000.gain.setTargetAtTime(this.eqSettings.band14000, t, 0.04);
-    this.updateMasterHeadroom();
+    if (this.filter60) this.filter60.gain.setTargetAtTime(this.eqSettings.band60, t, timeConstSec);
+    if (this.filter230) this.filter230.gain.setTargetAtTime(this.eqSettings.band230, t, timeConstSec);
+    if (this.filter910) this.filter910.gain.setTargetAtTime(this.eqSettings.band910, t, timeConstSec);
+    if (this.filter3600) this.filter3600.gain.setTargetAtTime(this.eqSettings.band3600, t, timeConstSec);
+    if (this.filter8000) this.filter8000.gain.setTargetAtTime(this.eqSettings.band8000, t, timeConstSec);
+    if (this.filter14000) this.filter14000.gain.setTargetAtTime(this.eqSettings.band14000, t, timeConstSec);
+    this.updateMasterHeadroom(timeConstSec);
   }
 
   public updateEq(nextEq: EqSettings): void {
@@ -364,7 +434,7 @@ class StudioAudioEngine {
     if (this.needsWebAudioGraph()) {
       this.ensureWebAudioGraph();
     }
-    this.applyEqValuesToNodes();
+    this.applyEqValuesToNodes(0.08);
   }
 
   public applyEqPreset(presetName: string): void {
@@ -391,7 +461,54 @@ class StudioAudioEngine {
     if (this.needsWebAudioGraph()) {
       this.ensureWebAudioGraph();
     }
-    this.applyMasteringParams();
+    this.applyMasteringParams(0.08);
+  }
+
+  /**
+   * Smoothly morphs EQ, Mastering, and pure stereo phase over 700ms for Adaptive Sound Autopilot
+   * without overwriting persisted manual EQ/Mastering settings or swapping WaveShaper curves mid-song.
+   */
+  public applyAutopilotDSP(
+    nextEq: EqSettings,
+    masterOverride: Partial<AudioMasterSettings>,
+    spatialWidth: number,
+    rampMs = 700
+  ): void {
+    this.autopilotEngaged = true;
+    this.eqSettings = { ...nextEq };
+    this.masterSettings = { ...this.masterSettings, ...masterOverride };
+    this.spatialWidth = Math.max(0.75, Math.min(1.0, spatialWidth));
+
+    this.ensureWebAudioGraph();
+    const tc = Math.max(0.08, rampMs / 1000 / 3);
+    this.applyEqValuesToNodes(tc);
+    this.applySpatialWidthToNodes(tc);
+    this.applyMasteringParams(tc);
+  }
+
+  /**
+   * Restores user's manually saved EQ, Mastering, Spatial width, and Hardware Bypass state
+   * immediately when Adaptive Sound Autopilot is disabled.
+   */
+  public restoreManualDspSettings(): { eq: EqSettings; master: AudioMasterSettings } {
+    this.autopilotEngaged = false;
+    this.eqSettings = this.loadEqSettings();
+    this.masterSettings = this.loadMasterSettings();
+    this.spatialWidth = 1.0;
+
+    if (this.webAudioAttached) {
+      this.applyEqValuesToNodes(0.13);
+      this.applySpatialWidthToNodes(0.13);
+      this.applyMasteringParams();
+    }
+    return { eq: { ...this.eqSettings }, master: { ...this.masterSettings } };
+  }
+
+  public setAutopilotEngaged(engaged: boolean): void {
+    this.autopilotEngaged = engaged;
+    if (engaged) {
+      this.ensureWebAudioGraph();
+    }
   }
 
   /**
@@ -461,6 +578,7 @@ class StudioAudioEngine {
       this.ensureWebAudioGraph();
     }
     this.applyMonoNodeState();
+    this.applySpatialWidthToNodes(0.08);
     this.applyMasteringParams();
   }
 
@@ -468,63 +586,77 @@ class StudioAudioEngine {
     return this.partyMonoBoost;
   }
 
-  private applyMasteringParams(): void {
+  private applyMasteringParams(timeConstSec = 0.08): void {
     if (!this.audioCtx || !this.webAudioAttached) return;
     const t = this.audioCtx.currentTime;
 
     if (this.subBassFilter) {
       const subGain = (this.masterSettings.subBassExciter / 100) * 6;
-      this.subBassFilter.gain.setTargetAtTime(subGain, t, 0.04);
+      this.subBassFilter.gain.setTargetAtTime(subGain, t, timeConstSec);
     }
 
     if (this.trebleExciterFilter) {
       const trebleGain = (this.masterSettings.trebleExciter / 100) * 5;
-      this.trebleExciterFilter.gain.setTargetAtTime(trebleGain, t, 0.04);
+      this.trebleExciterFilter.gain.setTargetAtTime(trebleGain, t, timeConstSec);
     }
 
-    if (this.tubeShaper) {
-      this.tubeShaper.curve = this.createTubeCurve(this.masterSettings.tubeSaturation);
+    if (this.tubeShaper && this.appliedTubeSaturation !== this.masterSettings.tubeSaturation) {
+      this.appliedTubeSaturation = this.masterSettings.tubeSaturation;
+      if (this.masterSettings.tubeSaturation) {
+        this.tubeShaper.oversample = '2x';
+        this.tubeShaper.curve = this.createTubeCurve();
+      } else {
+        this.tubeShaper.oversample = 'none';
+        this.tubeShaper.curve = null;
+      }
     }
 
     if (this.normalizerNode && this.normalizerMakeupGain) {
       if (this.partyMonoBoost) {
         // Subtle party loudness leveling without harsh pumping
-        this.normalizerNode.threshold.setTargetAtTime(-19, t, 0.04);
-        this.normalizerNode.knee.setTargetAtTime(10, t, 0.04);
-        this.normalizerNode.ratio.setTargetAtTime(3.2, t, 0.04);
-        this.normalizerNode.attack.setTargetAtTime(0.012, t, 0.04);
-        this.normalizerNode.release.setTargetAtTime(0.2, t, 0.04);
-        this.normalizerMakeupGain.gain.setTargetAtTime(1.22, t, 0.04);
+        this.normalizerNode.threshold.setTargetAtTime(-19, t, 0.08);
+        this.normalizerNode.knee.setTargetAtTime(10, t, 0.08);
+        this.normalizerNode.ratio.setTargetAtTime(3.0, t, 0.08);
+        this.normalizerNode.attack.setTargetAtTime(0.015, t, 0.08);
+        this.normalizerNode.release.setTargetAtTime(0.24, t, 0.08);
+        this.normalizerMakeupGain.gain.setTargetAtTime(1.2, t, 0.08);
       } else if (!this.masterSettings.normalizeVolume) {
-        this.normalizerNode.threshold.setTargetAtTime(0, t, 0.03);
-        this.normalizerNode.ratio.setTargetAtTime(1, t, 0.03);
-        this.normalizerNode.knee.setTargetAtTime(0, t, 0.03);
-        this.normalizerMakeupGain.gain.setTargetAtTime(1.0, t, 0.03);
+        this.normalizerNode.threshold.setTargetAtTime(0, t, 0.08);
+        this.normalizerNode.ratio.setTargetAtTime(1, t, 0.08);
+        this.normalizerNode.knee.setTargetAtTime(0, t, 0.08);
+        this.normalizerMakeupGain.gain.setTargetAtTime(1.0, t, 0.08);
       } else {
         const profile = this.getNormalizationProfile(this.masterSettings.normalizationLevel);
-        this.normalizerNode.threshold.setTargetAtTime(profile.threshold, t, 0.04);
-        this.normalizerNode.knee.setTargetAtTime(profile.knee, t, 0.04);
-        this.normalizerNode.ratio.setTargetAtTime(profile.ratio, t, 0.04);
-        this.normalizerNode.attack.setTargetAtTime(0.015, t, 0.04);
-        this.normalizerNode.release.setTargetAtTime(0.22, t, 0.04);
-        this.normalizerMakeupGain.gain.setTargetAtTime(profile.makeupGain, t, 0.04);
+        this.normalizerNode.threshold.setTargetAtTime(profile.threshold, t, 0.08);
+        this.normalizerNode.knee.setTargetAtTime(profile.knee, t, 0.08);
+        this.normalizerNode.ratio.setTargetAtTime(profile.ratio, t, 0.08);
+        this.normalizerNode.attack.setTargetAtTime(0.02, t, 0.08);
+        this.normalizerNode.release.setTargetAtTime(0.25, t, 0.08);
+        this.normalizerMakeupGain.gain.setTargetAtTime(profile.makeupGain, t, 0.08);
       }
     }
 
     if (this.limiterNode) {
-      if (this.masterSettings.limiterEnabled || this.partyMonoBoost) {
-        this.limiterNode.threshold.setTargetAtTime(this.partyMonoBoost ? -0.5 : -0.8, t, 0.03);
-        this.limiterNode.knee.setTargetAtTime(2.0, t, 0.03);
-        this.limiterNode.ratio.setTargetAtTime(20, t, 0.03);
-        this.limiterNode.attack.setTargetAtTime(0.002, t, 0.03);
-        this.limiterNode.release.setTargetAtTime(0.08, t, 0.03);
+      if (this.partyMonoBoost) {
+        this.limiterNode.threshold.setTargetAtTime(-0.6, t, 0.06);
+        this.limiterNode.knee.setTargetAtTime(4.0, t, 0.06);
+        this.limiterNode.ratio.setTargetAtTime(12, t, 0.06);
+        this.limiterNode.attack.setTargetAtTime(0.004, t, 0.06);
+        this.limiterNode.release.setTargetAtTime(0.12, t, 0.06);
+      } else if (this.masterSettings.limiterEnabled) {
+        // Transparent soft-knee safety limiter prevents clipping without sub-bass pumping
+        this.limiterNode.threshold.setTargetAtTime(-1.0, t, 0.06);
+        this.limiterNode.knee.setTargetAtTime(6.0, t, 0.06);
+        this.limiterNode.ratio.setTargetAtTime(4.0, t, 0.06);
+        this.limiterNode.attack.setTargetAtTime(0.006, t, 0.06);
+        this.limiterNode.release.setTargetAtTime(0.16, t, 0.06);
       } else {
-        this.limiterNode.threshold.setTargetAtTime(0, t, 0.03);
-        this.limiterNode.ratio.setTargetAtTime(1, t, 0.03);
+        this.limiterNode.threshold.setTargetAtTime(0, t, 0.06);
+        this.limiterNode.ratio.setTargetAtTime(1, t, 0.06);
       }
     }
 
-    this.updateMasterHeadroom();
+    this.updateMasterHeadroom(timeConstSec);
   }
 
   private getNormalizationProfile(level: NormalizationLevel) {
@@ -555,17 +687,37 @@ class StudioAudioEngine {
    * 4. /api/yt-stream (server-side title/artist resolver with 24h cache)
    * 5. Verified 320 kbps backup / Studio synthesizer
    */
+  public setNetworkBitrateDowngrade(downgrade: boolean): void {
+    this.downgradeBitrateForNetwork = downgrade;
+  }
+
+  private adaptUrlForNetwork(url: string): string {
+    if (!this.downgradeBitrateForNetwork) return url;
+    if (url.includes('saavncdn.com') && url.includes('_320.mp4')) {
+      return url.replace('_320.mp4', '_160.mp4');
+    }
+    return url;
+  }
+
+  /**
+   * Offline-first stream resolver + 3-Tier Silent Stream Recovery Chain:
+   * 1. IndexedDB offline cache (instant zero-network Blob URL)
+   * 2. Direct stream URL (adapted automatically if network speed drops)
+   * 3. /api/proxy-stream (CORS-safe server proxy with Range support)
+   * 4. /api/yt-stream (server-side title/artist resolver with 24h cache)
+   * 5. Verified 320 kbps backup / Studio synthesizer
+   */
   public async resolvePlayableUrl(song: Track): Promise<string> {
     const cachedUrl = await offlineCache.getCachedBlobUrl(song.id);
     if (cachedUrl) return cachedUrl;
 
     if (isFullLengthStreamUrl(song.streamUrl)) {
-      return song.streamUrl;
+      return this.adaptUrlForNetwork(song.streamUrl);
     }
 
     const byId = await musicApiService.resolveStreamById(song.id);
     if (byId && isFullLengthStreamUrl(byId)) {
-      return byId;
+      return this.adaptUrlForNetwork(byId);
     }
 
     try {
@@ -574,13 +726,13 @@ class StudioAudioEngine {
       );
       if (yt.ok) {
         const data = await yt.json();
-        if (data?.streamUrl) return data.streamUrl;
+        if (data?.streamUrl) return this.adaptUrlForNetwork(data.streamUrl);
       }
     } catch {
       // ignore
     }
 
-    return VERIFIED_320K_BACKUP;
+    return this.adaptUrlForNetwork(VERIFIED_320K_BACKUP);
   }
 
   /**
@@ -611,9 +763,115 @@ class StudioAudioEngine {
     return studioAudioSynthesizer.getStudioUrlForTrack(song);
   }
 
+  /**
+   * Real-time 4-band spectral energy + RMS loudness analysis using fftSize = 2048
+   * (~23.4 Hz/bin resolution at 48 kHz).
+   */
+  public analyzeSpectralEnergy(): {
+    active: boolean;
+    subBassRatio: number;
+    lowMidRatio: number;
+    vocalMidRatio: number;
+    highRatio: number;
+    rms: number;
+  } {
+    if (!this.analyserNode || !this.audioCtx || !this.audioElement || this.audioElement.paused) {
+      return {
+        active: false,
+        subBassRatio: 0.25,
+        lowMidRatio: 0.25,
+        vocalMidRatio: 0.3,
+        highRatio: 0.2,
+        rms: 0,
+      };
+    }
+
+    const binCount = this.analyserNode.frequencyBinCount; // 1024
+    const freqData = new Uint8Array(binCount);
+    const timeData = new Uint8Array(binCount);
+    this.analyserNode.getByteFrequencyData(freqData);
+    this.analyserNode.getByteTimeDomainData(timeData);
+
+    const hzPerBin = this.audioCtx.sampleRate / this.analyserNode.fftSize;
+    let subBass = 0;
+    let lowMid = 0;
+    let vocalMid = 0;
+    let highs = 0;
+    let subBins = 0;
+    let lowBins = 0;
+    let midBins = 0;
+    let highBins = 0;
+
+    for (let i = 1; i < binCount; i++) {
+      const hz = i * hzPerBin;
+      const val = freqData[i];
+      if (hz >= 20 && hz <= 120) {
+        subBass += val;
+        subBins++;
+      } else if (hz > 120 && hz <= 500) {
+        lowMid += val;
+        lowBins++;
+      } else if (hz > 500 && hz <= 3000) {
+        vocalMid += val;
+        midBins++;
+      } else if (hz >= 4000 && hz <= 16000) {
+        highs += val;
+        highBins++;
+      }
+    }
+
+    const avgSub = subBins > 0 ? subBass / subBins : 0;
+    const avgLow = lowBins > 0 ? lowMid / lowBins : 0;
+    const avgMid = midBins > 0 ? vocalMid / midBins : 0;
+    const avgHigh = highBins > 0 ? highs / highBins : 0;
+    const sum = avgSub + avgLow + avgMid + avgHigh;
+
+    let sumSq = 0;
+    for (let i = 0; i < timeData.length; i++) {
+      const norm = (timeData[i] - 128) / 128;
+      sumSq += norm * norm;
+    }
+    const rms = Math.sqrt(sumSq / timeData.length);
+
+    if (sum < 8) {
+      return {
+        active: false,
+        subBassRatio: 0.25,
+        lowMidRatio: 0.25,
+        vocalMidRatio: 0.3,
+        highRatio: 0.2,
+        rms,
+      };
+    }
+
+    return {
+      active: true,
+      subBassRatio: avgSub / sum,
+      lowMidRatio: avgLow / sum,
+      vocalMidRatio: avgMid / sum,
+      highRatio: avgHigh / sum,
+      rms,
+    };
+  }
+
   public getFrequencyData(array: Uint8Array): void {
     if (this.analyserNode) {
-      this.analyserNode.getByteFrequencyData(array as unknown as Uint8Array<ArrayBuffer>);
+      const binCount = this.analyserNode.frequencyBinCount;
+      if (array.length >= binCount) {
+        this.analyserNode.getByteFrequencyData(array as unknown as Uint8Array<ArrayBuffer>);
+        return;
+      }
+      const fullBins = new Uint8Array(binCount);
+      this.analyserNode.getByteFrequencyData(fullBins);
+      const step = Math.max(1, Math.floor((binCount * 0.65) / array.length));
+      for (let i = 0; i < array.length; i++) {
+        let peak = 0;
+        const base = i * step;
+        for (let j = 0; j < step && base + j < binCount; j++) {
+          if (fullBins[base + j] > peak) peak = fullBins[base + j];
+        }
+        array[i] = peak;
+      }
       return;
     }
     // Smooth rhythmic fallback animation when Hardware Stereo Bypass is active (zero Web Audio overhead)

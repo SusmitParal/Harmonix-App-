@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
+import { adaptiveAudioEngine } from '../services/adaptiveAudioEngine';
 import { audioEngine } from '../services/audioEngine';
 import { cacheService } from '../services/cacheService';
 import { CURATED_PARTY100_TRACKS, CURATED_TRIP100_TRACKS } from '../services/curatedPlaylists';
@@ -70,6 +71,11 @@ interface PlayerContextType {
   jumpToUpNext: (upNextOffset: number) => Promise<void>;
   reshuffleUpNext: () => void;
   getUpcomingNextTrack: () => Track | null;
+  endlessQueueEnabled: boolean;
+  setEndlessQueueEnabled: (enabled: boolean) => void;
+  toggleEndlessQueue: () => void;
+  isLoadingAutoplay: boolean;
+  loadMoreAutoplay: () => Promise<void>;
   setCurrentTrackMetadata: (track: Track) => void;
   syncExternalPlayState: (playing: boolean, track?: Track, timeSec?: number) => void;
 
@@ -98,10 +104,14 @@ interface PlayerContextType {
   eqSettings: EqSettings;
   updateEq: (nextEq: EqSettings) => void;
   applyEqPreset: (presetName: string) => void;
+  resetAudioToBypass: () => void;
   masterSettings: AudioMasterSettings;
   updateMasterSettings: (settings: Partial<AudioMasterSettings>) => void;
   audioQuality: AudioQualityTier;
   setAudioQuality: (quality: AudioQualityTier) => void;
+  autopilotEnabled: boolean;
+  setAutopilotEnabled: (enabled: boolean) => void;
+  autopilotYieldedForTrack: boolean;
 
   // Silent context engines (read cleanly when needed without UI clutter)
   heartRateBpm: number;
@@ -144,6 +154,102 @@ const STORAGE_KEY_QUALITY = 'harmonix_audio_quality';
 const STORAGE_KEY_HISTORY = 'harmonix_history';
 const STORAGE_KEY_SHUFFLE = 'harmonix_shuffle';
 const STORAGE_KEY_REPEAT = 'harmonix_repeat_mode';
+const STORAGE_KEY_ENDLESS_QUEUE = 'harmonix_endless_autoplay';
+const STORAGE_KEY_PLAYBACK_SESSION = 'harmonix_playback_session_v1';
+
+interface SavedPlaybackSession {
+  currentTrack: Track;
+  currentTime: number;
+  duration: number;
+  queue: Track[];
+  originalQueue?: Track[];
+  queueIndex: number;
+  priorityQueue: Track[];
+  queueSourceLabel: string;
+  recentPrevious?: Track[];
+  volume: number;
+  isMuted: boolean;
+  savedAt: number;
+}
+
+function hasExplicitTrackDeepLink(): boolean {
+  try {
+    const hash = window.location.hash || '';
+    const params = new URLSearchParams(window.location.search || '');
+    return Boolean(params.get('track') || hash.startsWith('#track='));
+  } catch {
+    return false;
+  }
+}
+
+function readInitialPlaybackSession(): SavedPlaybackSession | null {
+  if (hasExplicitTrackDeepLink()) return null;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PLAYBACK_SESSION);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedPlaybackSession>;
+    if (!parsed?.currentTrack?.id || !parsed.currentTrack.title) return null;
+
+    const rawDuration =
+      typeof parsed.duration === 'number' && Number.isFinite(parsed.duration) && parsed.duration > 0
+        ? parsed.duration
+        : parsed.currentTrack.duration || 210;
+    const rawTime =
+      typeof parsed.currentTime === 'number' && Number.isFinite(parsed.currentTime) && parsed.currentTime >= 0
+        ? parsed.currentTime
+        : 0;
+    // If track essentially reached the very end, restart cleanly at 0:00
+    const safeTime = rawDuration > 5 && rawTime >= rawDuration - 0.75 ? 0 : Math.min(rawTime, rawDuration);
+
+    const rawQueue = Array.isArray(parsed.queue) && parsed.queue.length > 0 ? parsed.queue : [parsed.currentTrack];
+    let qIdx = typeof parsed.queueIndex === 'number' && Number.isFinite(parsed.queueIndex) ? parsed.queueIndex : 0;
+    if (qIdx < 0 || qIdx >= rawQueue.length || rawQueue[qIdx]?.id !== parsed.currentTrack.id) {
+      const matched = rawQueue.findIndex((t) => t?.id === parsed.currentTrack!.id);
+      qIdx = matched >= 0 ? matched : 0;
+    }
+
+    return {
+      currentTrack: parsed.currentTrack,
+      currentTime: safeTime,
+      duration: rawDuration,
+      queue: rawQueue,
+      originalQueue:
+        Array.isArray(parsed.originalQueue) && parsed.originalQueue.length > 0 ? parsed.originalQueue : rawQueue,
+      queueIndex: qIdx,
+      priorityQueue: Array.isArray(parsed.priorityQueue) ? parsed.priorityQueue : [],
+      queueSourceLabel: parsed.queueSourceLabel || 'Harmonix Mix',
+      recentPrevious: Array.isArray(parsed.recentPrevious) ? parsed.recentPrevious : [],
+      volume:
+        typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
+          ? Math.max(0, Math.min(1, parsed.volume))
+          : 0.85,
+      isMuted: Boolean(parsed.isMuted),
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function compactQueueWindow(tracks: Track[], activeIndex: number, maxItems = 60): { items: Track[]; index: number } {
+  if (tracks.length <= maxItems) {
+    return { items: tracks, index: Math.max(0, Math.min(activeIndex, Math.max(0, tracks.length - 1))) };
+  }
+  const safeIdx = Math.max(0, Math.min(activeIndex, tracks.length - 1));
+  const start = Math.max(0, Math.min(safeIdx - 15, tracks.length - maxItems));
+  const end = Math.min(tracks.length, start + maxItems);
+  return {
+    items: tracks.slice(start, end),
+    index: safeIdx - start,
+  };
+}
+
+function formatResumeClock(secs: number): string {
+  if (!Number.isFinite(secs) || secs < 0) return '0:00';
+  const m = Math.floor(secs / 60);
+  const s = Math.floor(secs % 60);
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
 
 function fisherYatesShuffle<T>(items: T[]): T[] {
   const arr = [...items];
@@ -186,15 +292,34 @@ function readInitialPartyCode(): string | null {
 }
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const initialSessionRef = useRef<SavedPlaybackSession | null | undefined>(undefined);
+  if (initialSessionRef.current === undefined) {
+    initialSessionRef.current = readInitialPlaybackSession();
+  }
+  const initialSession = initialSessionRef.current;
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const recoveryTierRef = useRef<number>(0);
   const stallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shouldBePlayingRef = useRef<boolean>(false);
+  const isRecoveringStreamRef = useRef<boolean>(false);
+  const pendingResumeTimeRef = useRef<number | null>(
+    initialSession && initialSession.currentTime > 0.25 ? initialSession.currentTime : null
+  );
+  const lastSessionSaveAtRef = useRef<number>(0);
+  const hasShownResumeToastRef = useRef<boolean>(false);
   const trackMapRef = useRef<Map<string, Track>>(new Map());
 
-  // Seed initial known tracks map
+  // Seed initial known tracks map (including restored session tracks)
   if (trackMapRef.current.size === 0) {
-    [...CURATED_CATALOG, ...CURATED_TRIP100_TRACKS, ...CURATED_PARTY100_TRACKS].forEach((t) => {
-      trackMapRef.current.set(t.id, t);
+    [
+      ...CURATED_CATALOG,
+      ...CURATED_TRIP100_TRACKS,
+      ...CURATED_PARTY100_TRACKS,
+      ...(initialSession ? [initialSession.currentTrack, ...initialSession.queue, ...initialSession.priorityQueue] : []),
+    ].forEach((t) => {
+      if (t?.id) trackMapRef.current.set(t.id, t);
     });
     try {
       const savedMeta = localStorage.getItem(STORAGE_KEY_LIKED_TRACKS_META);
@@ -243,13 +368,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setView('play-together');
   }, []);
 
-  // Playback state
-  const [currentTrack, setCurrentTrack] = useState<Track | null>(CURATED_CATALOG[0]);
+  // Playback state (hydrated from last saved session so user resumes exactly where they left off)
+  const [currentTrack, setCurrentTrack] = useState<Track | null>(
+    () => initialSession?.currentTrack ?? CURATED_CATALOG[0]
+  );
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(CURATED_CATALOG[0].duration);
-  const [volume, setVolumeState] = useState(0.85);
-  const [isMuted, setIsMuted] = useState(false);
+  const [currentTime, setCurrentTime] = useState<number>(() => initialSession?.currentTime ?? 0);
+  const [duration, setDuration] = useState<number>(
+    () => initialSession?.duration ?? CURATED_CATALOG[0].duration
+  );
+  const [volume, setVolumeState] = useState<number>(() => initialSession?.volume ?? 0.85);
+  const [isMuted, setIsMuted] = useState<boolean>(() => initialSession?.isMuted ?? false);
   const [repeatMode, setRepeatMode] = useState<'off' | 'all' | 'one'>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_REPEAT);
@@ -257,7 +386,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } catch {
       // ignore
     }
-    return 'all';
+    return 'off'; // Spotify behavior: Repeat Off by default so Never-Ending Queue flows seamlessly
   });
   const [isShuffled, setIsShuffled] = useState<boolean>(() => {
     try {
@@ -266,20 +395,40 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return false;
     }
   });
-  const [queue, setQueue] = useState<Track[]>(CURATED_CATALOG);
-  const [queueIndex, setQueueIndex] = useState(0);
-  const [priorityQueue, setPriorityQueue] = useState<Track[]>([]);
-  const [queueSourceLabel, setQueueSourceLabel] = useState<string>('Harmonix Mix');
+  const [endlessQueueEnabled, setEndlessQueueEnabledState] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_ENDLESS_QUEUE);
+      if (saved === 'false') return false;
+    } catch {
+      // ignore
+    }
+    return true; // Spotify-style Endless Autoplay ON by default
+  });
+  const [isLoadingAutoplay, setIsLoadingAutoplay] = useState(false);
+  const [queue, setQueue] = useState<Track[]>(() => initialSession?.queue ?? CURATED_CATALOG);
+  const [queueIndex, setQueueIndex] = useState<number>(() => initialSession?.queueIndex ?? 0);
+  const [priorityQueue, setPriorityQueue] = useState<Track[]>(() => initialSession?.priorityQueue ?? []);
+  const [queueSourceLabel, setQueueSourceLabel] = useState<string>(
+    () => initialSession?.queueSourceLabel ?? 'Harmonix Mix'
+  );
 
   // Synchronous refs to prevent stale closures across rapid Next/Prev/Auto-Advance events
-  const originalQueueRef = useRef<Track[]>(CURATED_CATALOG);
-  const queueRef = useRef<Track[]>(CURATED_CATALOG);
-  const queueIndexRef = useRef<number>(0);
-  const priorityQueueRef = useRef<Track[]>([]);
+  const originalQueueRef = useRef<Track[]>(initialSession?.originalQueue ?? CURATED_CATALOG);
+  const queueRef = useRef<Track[]>(initialSession?.queue ?? CURATED_CATALOG);
+  const queueIndexRef = useRef<number>(initialSession?.queueIndex ?? 0);
+  const priorityQueueRef = useRef<Track[]>(initialSession?.priorityQueue ?? []);
+  const queueSourceLabelRef = useRef<string>(initialSession?.queueSourceLabel ?? 'Harmonix Mix');
+  const volumeRef = useRef<number>(initialSession?.volume ?? 0.85);
+  const isMutedRef = useRef<boolean>(initialSession?.isMuted ?? false);
+  const currentTimeRef = useRef<number>(initialSession?.currentTime ?? 0);
+  const durationRef = useRef<number>(initialSession?.duration ?? CURATED_CATALOG[0].duration);
   const isShuffledRef = useRef<boolean>(isShuffled);
   const repeatModeRef = useRef<'off' | 'all' | 'one'>(repeatMode);
-  const currentTrackRef = useRef<Track | null>(CURATED_CATALOG[0]);
-  const playedHistoryStackRef = useRef<Track[]>([]);
+  const endlessQueueEnabledRef = useRef<boolean>(endlessQueueEnabled);
+  const currentTrackRef = useRef<Track | null>(initialSession?.currentTrack ?? CURATED_CATALOG[0]);
+  const playedHistoryStackRef = useRef<Track[]>(initialSession?.recentPrevious ?? []);
+  const autoplayBatchRef = useRef<number>(0);
+  const autoplayFetchingPromiseRef = useRef<Promise<Track[]> | null>(null);
 
   useEffect(() => {
     queueRef.current = queue;
@@ -291,11 +440,26 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     priorityQueueRef.current = priorityQueue;
   }, [priorityQueue]);
   useEffect(() => {
+    queueSourceLabelRef.current = queueSourceLabel;
+  }, [queueSourceLabel]);
+  useEffect(() => {
+    volumeRef.current = volume;
+  }, [volume]);
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+  useEffect(() => {
+    durationRef.current = duration;
+  }, [duration]);
+  useEffect(() => {
     isShuffledRef.current = isShuffled;
   }, [isShuffled]);
   useEffect(() => {
     repeatModeRef.current = repeatMode;
   }, [repeatMode]);
+  useEffect(() => {
+    endlessQueueEnabledRef.current = endlessQueueEnabled;
+  }, [endlessQueueEnabled]);
   useEffect(() => {
     currentTrackRef.current = currentTrack;
   }, [currentTrack]);
@@ -369,9 +533,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     ];
   });
 
-  // Studio EQ, Mastering & Audio Quality
+  // Studio EQ, Mastering, Adaptive Autopilot & Audio Quality
   const [eqSettings, setEqSettingsState] = useState<EqSettings>(audioEngine.eqSettings);
   const [masterSettings, setMasterSettingsState] = useState<AudioMasterSettings>(audioEngine.masterSettings);
+  const [autopilotEnabled, setAutopilotEnabledState] = useState<boolean>(() => adaptiveAudioEngine.isEnabled());
+  const [autopilotYieldedForTrack, setAutopilotYieldedForTrack] = useState<boolean>(false);
   const [audioQuality, setAudioQualityState] = useState<AudioQualityTier>(() => {
     try {
       return (localStorage.getItem(STORAGE_KEY_QUALITY) as AudioQualityTier) || '320k';
@@ -491,28 +657,179 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     refreshCachedTracks();
   }, [refreshCachedTracks]);
 
-  // Initialize Audio Engine with single master <audio> element (Hardware Stereo Bypass by default)
-  useEffect(() => {
-    if (audioRef.current) {
-      audioEngine.initialize(audioRef.current);
+  // Snapshot full playback state immediately to localStorage so user always catches up where they left off
+  const persistPlaybackSession = useCallback((explicitTimeSec?: number) => {
+    const track = currentTrackRef.current;
+    if (!track?.id) return;
+    // Do not overwrite user's personal session while listening as a guest in someone else's Party Sync room
+    if (partySyncService.getSnapshot().inRoom && partySyncService.getSnapshot().role !== 'host') return;
+
+    const el = audioRef.current;
+    let resolvedTime = currentTimeRef.current;
+    if (typeof explicitTimeSec === 'number' && Number.isFinite(explicitTimeSec)) {
+      resolvedTime = Math.max(0, explicitTimeSec);
+    } else if (pendingResumeTimeRef.current !== null) {
+      resolvedTime = pendingResumeTimeRef.current;
+    } else if (el && el.readyState >= 1 && Number.isFinite(el.currentTime)) {
+      resolvedTime = Math.max(0, el.currentTime);
+    }
+
+    const resolvedDuration =
+      el && Number.isFinite(el.duration) && el.duration > 0
+        ? el.duration
+        : durationRef.current || track.duration || 210;
+
+    const compactedQueue = compactQueueWindow(queueRef.current, queueIndexRef.current, 60);
+    const compactedOriginal = compactQueueWindow(
+      originalQueueRef.current.length > 0 ? originalQueueRef.current : queueRef.current,
+      queueIndexRef.current,
+      60
+    );
+
+    const payload: SavedPlaybackSession = {
+      currentTrack: track,
+      currentTime: resolvedTime,
+      duration: resolvedDuration,
+      queue: compactedQueue.items,
+      originalQueue: compactedOriginal.items,
+      queueIndex: compactedQueue.index,
+      priorityQueue: priorityQueueRef.current.slice(0, 40),
+      queueSourceLabel: queueSourceLabelRef.current || 'Harmonix Mix',
+      recentPrevious: playedHistoryStackRef.current.slice(-20),
+      volume: volumeRef.current,
+      isMuted: isMutedRef.current,
+      savedAt: Date.now(),
+    };
+
+    try {
+      localStorage.setItem(STORAGE_KEY_PLAYBACK_SESSION, JSON.stringify(payload));
+      lastSessionSaveAtRef.current = Date.now();
+    } catch {
+      // ignore storage quota edge
     }
   }, []);
 
-  // Pre-load initial track + 2-track transient buffer for second track
+  // Initialize Audio Engine, restore volume, & attach Adaptive Sound Autopilot
   useEffect(() => {
-    if (audioRef.current && currentTrack) {
-      audioEngine
-        .resolvePlayableUrl(currentTrack)
-        .then((url) => {
-          if (
-            audioRef.current &&
-            (!audioRef.current.src || audioRef.current.src === '' || audioRef.current.src === window.location.href)
-          ) {
-            audioRef.current.src = url;
-          }
-        })
-        .catch(() => {});
+    adaptiveAudioEngine.registerSyncCallbacks({
+      onDspSync: ({ eq, master }) => {
+        setEqSettingsState(eq);
+        setMasterSettingsState(master);
+      },
+      onYieldChange: (yielded) => {
+        setAutopilotYieldedForTrack(yielded);
+      },
+    });
+
+    if (audioRef.current) {
+      const initialVol = isMutedRef.current ? 0 : volumeRef.current;
+      audioRef.current.volume = initialVol;
+      audioEngine.setVolume(initialVol);
+      audioEngine.initialize(audioRef.current);
+      const cleanupMonitor = adaptiveAudioEngine.attachStreamHealthMonitor(audioRef.current, () => {
+        if (priorityQueueRef.current.length > 0) return priorityQueueRef.current[0];
+        const q = queueRef.current;
+        if (q.length === 0) return null;
+        if (queueIndexRef.current + 1 < q.length) return q[queueIndexRef.current + 1];
+        return repeatModeRef.current === 'all' ? q[0] : null;
+      });
+      return cleanupMonitor;
     }
+  }, []);
+
+  // Persist session whenever queue, track, volume, or mute updates, and immediately on pagehide/beforeunload/tab hide
+  useEffect(() => {
+    persistPlaybackSession();
+  }, [currentTrack, queue, queueIndex, priorityQueue, queueSourceLabel, volume, isMuted, persistPlaybackSession]);
+
+  useEffect(() => {
+    const flushSession = () => {
+      persistPlaybackSession();
+    };
+    const onVisibilityLeave = () => {
+      if (document.visibilityState === 'hidden') {
+        persistPlaybackSession();
+      }
+    };
+    window.addEventListener('pagehide', flushSession);
+    window.addEventListener('beforeunload', flushSession);
+    document.addEventListener('visibilitychange', onVisibilityLeave);
+    return () => {
+      window.removeEventListener('pagehide', flushSession);
+      window.removeEventListener('beforeunload', flushSession);
+      document.removeEventListener('visibilitychange', onVisibilityLeave);
+    };
+  }, [persistPlaybackSession]);
+
+  // Show a gentle resume toast after splash screen finishes if restored mid-song or from previous session
+  useEffect(() => {
+    if (hasShownResumeToastRef.current || !initialSession) return;
+    hasShownResumeToastRef.current = true;
+    const shouldNotify =
+      initialSession.currentTime >= 3 || initialSession.currentTrack.id !== CURATED_CATALOG[0].id;
+    if (!shouldNotify) return;
+
+    const timer = setTimeout(() => {
+      if (!shouldBePlayingRef.current && currentTrackRef.current?.id === initialSession.currentTrack.id) {
+        const timeText =
+          initialSession.currentTime >= 3 ? ` · ${formatResumeClock(initialSession.currentTime)}` : '';
+        showToast(`Ready to resume "${initialSession.currentTrack.title}"${timeText}`);
+      }
+    }, 2350);
+
+    return () => clearTimeout(timer);
+  }, [initialSession, showToast]);
+
+  // Pre-load initial/restored track at exact saved timestamp + warm preload for upcoming track
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el || !currentTrack) return;
+
+    let cancelled = false;
+    const applyPendingSeek = () => {
+      const target = pendingResumeTimeRef.current;
+      if (target === null || !el.paused) return;
+      const maxSeek = Number.isFinite(el.duration) && el.duration > 1 ? el.duration - 0.5 : target;
+      const safeTarget = Math.max(0, Math.min(target, maxSeek));
+      try {
+        el.currentTime = safeTarget;
+        currentTimeRef.current = safeTarget;
+        setCurrentTime(safeTarget);
+      } catch {
+        // will be retried when play() is invoked
+      }
+    };
+
+    audioEngine
+      .resolvePlayableUrl(currentTrack)
+      .then((url) => {
+        if (cancelled || !audioRef.current) return;
+        const targetEl = audioRef.current;
+        if (!targetEl.src || targetEl.src === '' || targetEl.src === window.location.href) {
+          targetEl.src = url;
+          if (pendingResumeTimeRef.current !== null) {
+            if (targetEl.readyState >= 1) {
+              applyPendingSeek();
+            } else {
+              targetEl.addEventListener('loadedmetadata', applyPendingSeek, { once: true });
+            }
+          }
+        }
+      })
+      .catch(() => {});
+
+    const upcoming =
+      priorityQueueRef.current[0] ||
+      queueRef.current[queueIndexRef.current + 1] ||
+      null;
+    if (upcoming && upcoming.id !== currentTrack.id) {
+      audioEngine.preloadNextTrack(upcoming);
+    }
+
+    return () => {
+      cancelled = true;
+      el.removeEventListener('loadedmetadata', applyPendingSeek);
+    };
   }, [currentTrack]);
 
   // Deep link #track=<id> support on startup
@@ -522,6 +839,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const params = new URLSearchParams(window.location.search);
       const trackParam = params.get('track') || (hash.startsWith('#track=') ? decodeURIComponent(hash.slice(7)) : '');
       if (trackParam) {
+        pendingResumeTimeRef.current = null;
+        currentTimeRef.current = 0;
+        setCurrentTime(0);
         const match = CURATED_CATALOG.find((t) => t.id === trackParam);
         if (match) {
           setCurrentTrack(match);
@@ -536,31 +856,89 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
-  const clearStallTimer = () => {
+  const clearStallTimer = useCallback(() => {
     if (stallTimerRef.current) {
       clearTimeout(stallTimerRef.current);
       stallTimerRef.current = null;
     }
-  };
-
-  // Arm 8-second silent stall detection whenever loading a remote track
-  const armStallRecovery = useCallback((track: Track) => {
-    clearStallTimer();
-    stallTimerRef.current = setTimeout(async () => {
-      const el = audioRef.current;
-      if (!el || !track) return;
-      if (el.readyState < 3 && !el.paused && recoveryTierRef.current < 4) {
-        recoveryTierRef.current += 1;
-        try {
-          const recoveredUrl = await audioEngine.recoverNextStreamTier(track, recoveryTierRef.current);
-          el.src = recoveredUrl;
-          await el.play();
-        } catch {
-          // Next error event will escalate tier
-        }
-      }
-    }, 8000);
   }, []);
+
+  const clearAutoResumeTimer = useCallback(() => {
+    if (autoResumeTimerRef.current) {
+      clearTimeout(autoResumeTimerRef.current);
+      autoResumeTimerRef.current = null;
+    }
+  }, []);
+
+  /**
+   * Recovers a stalled or dropped stream cleanly while preserving the exact mid-song playback position.
+   */
+  const recoverStreamAtPosition = useCallback(
+    async (track: Track, resumePosSec: number): Promise<boolean> => {
+      const el = audioRef.current;
+      if (!el || isRecoveringStreamRef.current) return false;
+      if (recoveryTierRef.current >= 4) return false;
+
+      isRecoveringStreamRef.current = true;
+      recoveryTierRef.current += 1;
+      const safePos = Number.isFinite(resumePosSec) && resumePosSec > 0 ? resumePosSec : 0;
+
+      try {
+        await audioEngine.ensureAudioContext();
+        const recoveredUrl = await audioEngine.recoverNextStreamTier(track, recoveryTierRef.current);
+        el.src = recoveredUrl;
+        el.playbackRate = audioEngine.getPlaybackRate();
+
+        await new Promise<void>((resolve) => {
+          if (el.readyState >= 1) {
+            resolve();
+            return;
+          }
+          const done = () => {
+            clearTimeout(metaTimer);
+            el.removeEventListener('loadedmetadata', done);
+            resolve();
+          };
+          const metaTimer = setTimeout(done, 3500);
+          el.addEventListener('loadedmetadata', done, { once: true });
+        });
+
+        if (safePos > 0 && (!Number.isFinite(el.duration) || safePos < el.duration - 1)) {
+          try {
+            el.currentTime = safePos;
+          } catch {
+            // ignore unseekable edge
+          }
+        }
+
+        if (shouldBePlayingRef.current) {
+          await el.play();
+          setIsPlaying(true);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        isRecoveringStreamRef.current = false;
+      }
+    },
+    []
+  );
+
+  // Arm mid-song / start stall detection whenever loading or buffering a remote track
+  const armStallRecovery = useCallback(
+    (track: Track) => {
+      clearStallTimer();
+      stallTimerRef.current = setTimeout(async () => {
+        const el = audioRef.current;
+        if (!el || !track || el.ended) return;
+        if (shouldBePlayingRef.current && (el.readyState < 3 || el.paused) && recoveryTierRef.current < 4) {
+          await recoverStreamAtPosition(track, el.currentTime);
+        }
+      }, 4500);
+    },
+    [clearStallTimer, recoverStreamAtPosition]
+  );
 
   const setVolume = useCallback(
     (val: number) => {
@@ -587,16 +965,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const startAudioPlayback = useCallback(
     async (track: Track, startOffsetSec = 0, upcomingTrack?: Track | null) => {
-      if (!audioRef.current) return;
+      const el = audioRef.current;
+      if (!el) return;
 
       trackMapRef.current.set(track.id, track);
       recoveryTierRef.current = 0;
+      shouldBePlayingRef.current = true;
+      const safeOffset = Number.isFinite(startOffsetSec) && startOffsetSec > 0 ? startOffsetSec : 0;
+      pendingResumeTimeRef.current = safeOffset > 0 ? safeOffset : null;
+      currentTimeRef.current = safeOffset;
+      setCurrentTime(safeOffset);
       clearStallTimer();
+      clearAutoResumeTimer();
 
       currentTrackRef.current = track;
       setCurrentTrack(track);
+      durationRef.current = track.duration || 210;
       setDuration(track.duration || 210);
       recordHistory(track);
+      persistPlaybackSession(safeOffset);
 
       if (upcomingTrack && upcomingTrack.id !== track.id) {
         audioEngine.preloadNextTrack(upcomingTrack);
@@ -605,21 +992,47 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       try {
         await audioEngine.ensureAudioContext();
         const playbackUrl = await audioEngine.resolvePlayableUrl(track);
-        audioRef.current.src = playbackUrl;
-        audioRef.current.playbackRate = audioEngine.getPlaybackRate();
-        audioRef.current.currentTime = startOffsetSec > 0 ? startOffsetSec : 0;
+        el.src = playbackUrl;
+        clearAutoResumeTimer();
+        el.playbackRate = audioEngine.getPlaybackRate();
+
+        if (safeOffset > 0) {
+          await new Promise<void>((resolve) => {
+            if (el.readyState >= 1) {
+              resolve();
+              return;
+            }
+            const done = () => {
+              clearTimeout(metaTimer);
+              el.removeEventListener('loadedmetadata', done);
+              resolve();
+            };
+            const metaTimer = setTimeout(done, 3500);
+            el.addEventListener('loadedmetadata', done, { once: true });
+          });
+          if (!Number.isFinite(el.duration) || safeOffset < el.duration - 0.5) {
+            try {
+              el.currentTime = safeOffset;
+            } catch {
+              // ignore unseekable edge
+            }
+          }
+          pendingResumeTimeRef.current = null;
+        }
 
         armStallRecovery(track);
 
         try {
-          await audioRef.current.play();
+          await el.play();
           setIsPlaying(true);
+          adaptiveAudioEngine.onTrackStarted(track);
         } catch {
-          recoveryTierRef.current = 1;
-          const fallbackUrl = await audioEngine.recoverNextStreamTier(track, 1);
-          audioRef.current.src = fallbackUrl;
-          await audioRef.current.play();
-          setIsPlaying(true);
+          const ok = await recoverStreamAtPosition(track, safeOffset);
+          if (ok) {
+            adaptiveAudioEngine.onTrackStarted(track);
+          } else {
+            throw new Error('Primary and recovery tiers failed');
+          }
         }
       } catch {
         try {
@@ -628,14 +1041,24 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             audioRef.current.src = synthUrl;
             await audioRef.current.play();
             setIsPlaying(true);
+            adaptiveAudioEngine.onTrackStarted(track);
           }
         } catch {
+          shouldBePlayingRef.current = false;
           showToast('Tap play to start audio stream');
           setIsPlaying(false);
         }
       }
     },
-    [armStallRecovery, recordHistory, showToast]
+    [
+      armStallRecovery,
+      clearAutoResumeTimer,
+      clearStallTimer,
+      persistPlaybackSession,
+      recordHistory,
+      recoverStreamAtPosition,
+      showToast,
+    ]
   );
 
   const playTrack = useCallback(
@@ -666,6 +1089,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       let resolvedQueue = queueRef.current;
 
       if (newQueue && newQueue.length > 0) {
+        autoplayBatchRef.current = 0;
         originalQueueRef.current = [...newQueue];
         if (isShuffledRef.current) {
           // Keep selected track at index 0 and Fisher-Yates shuffle the remaining tracks
@@ -682,6 +1106,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (foundIdx >= 0) {
           nextIdx = foundIdx;
         } else {
+          autoplayBatchRef.current = 0;
           resolvedQueue = [track, ...resolvedQueue];
           originalQueueRef.current = [track, ...originalQueueRef.current.filter((t) => t.id !== track.id)];
           nextIdx = 0;
@@ -697,6 +1122,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         priorityQueueRef.current[0] ||
         resolvedQueue[(nextIdx + 1) % Math.max(1, resolvedQueue.length)];
       await startAudioPlayback(track, startOffsetSec, upcoming);
+      maybeTopUpEndlessQueueRef.current?.(track);
     },
     [registerTracks, showToast, startAudioPlayback]
   );
@@ -739,16 +1165,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setQueue(shuffled);
       setQueueIndex(0);
 
+      autoplayBatchRef.current = 0;
       const firstTrack = shuffled[0];
       const upcoming = priorityQueueRef.current[0] || shuffled[1] || null;
       showToast(`Shuffle Play · ${tracks.length} tracks`);
       await startAudioPlayback(firstTrack, 0, upcoming);
+      maybeTopUpEndlessQueueRef.current?.(firstTrack);
     },
     [registerTracks, showToast, startAudioPlayback]
   );
 
   const togglePlayPause = useCallback(async () => {
-    if (!audioRef.current || !currentTrack) return;
+    const el = audioRef.current;
+    if (!el || !currentTrack) return;
     await audioEngine.ensureAudioContext();
 
     const partySnap = partySyncService.getSnapshot();
@@ -766,31 +1195,84 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     if (isPlaying) {
-      audioRef.current.pause();
-      setIsPlaying(false);
+      shouldBePlayingRef.current = false;
+      clearAutoResumeTimer();
       clearStallTimer();
+      const exactPos =
+        el.readyState >= 1 && Number.isFinite(el.currentTime) ? el.currentTime : currentTimeRef.current;
+      el.pause();
+      currentTimeRef.current = exactPos;
+      setCurrentTime(exactPos);
+      setIsPlaying(false);
+      persistPlaybackSession(exactPos);
     } else {
+      shouldBePlayingRef.current = true;
       try {
-        if (!audioRef.current.src || audioRef.current.src === '' || audioRef.current.src === window.location.href) {
+        if (!el.src || el.src === '' || el.src === window.location.href) {
           const url = await audioEngine.resolvePlayableUrl(currentTrack);
-          audioRef.current.src = url;
+          el.src = url;
         }
+
+        if (pendingResumeTimeRef.current !== null) {
+          const resumeTarget = pendingResumeTimeRef.current;
+          if (el.readyState < 1) {
+            await new Promise<void>((resolve) => {
+              const done = () => {
+                clearTimeout(metaTimer);
+                el.removeEventListener('loadedmetadata', done);
+                resolve();
+              };
+              const metaTimer = setTimeout(done, 3500);
+              el.addEventListener('loadedmetadata', done, { once: true });
+            });
+          }
+          const maxSeek = Number.isFinite(el.duration) && el.duration > 1 ? el.duration - 0.5 : resumeTarget;
+          const clampedTarget = Math.max(0, Math.min(resumeTarget, maxSeek));
+          try {
+            el.currentTime = clampedTarget;
+          } catch {
+            // ignore unseekable edge
+          }
+          currentTimeRef.current = clampedTarget;
+          setCurrentTime(clampedTarget);
+          pendingResumeTimeRef.current = null;
+        }
+
         armStallRecovery(currentTrack);
-        await audioRef.current.play();
+        await el.play();
         setIsPlaying(true);
+        adaptiveAudioEngine.onTrackStarted(currentTrack);
       } catch {
+        const resumeAt = pendingResumeTimeRef.current ?? currentTimeRef.current;
+        const ok = await recoverStreamAtPosition(currentTrack, resumeAt);
+        if (ok) {
+          pendingResumeTimeRef.current = null;
+          adaptiveAudioEngine.onTrackStarted(currentTrack);
+          return;
+        }
         try {
           const synthUrl = await studioAudioSynthesizer.getStudioUrlForTrack(currentTrack);
-          audioRef.current.src = synthUrl;
-          await audioRef.current.play();
+          el.src = synthUrl;
+          await el.play();
           setIsPlaying(true);
+          adaptiveAudioEngine.onTrackStarted(currentTrack);
         } catch {
+          shouldBePlayingRef.current = false;
           showToast('Tap play to start audio stream');
           setIsPlaying(false);
         }
       }
     }
-  }, [armStallRecovery, currentTrack, isPlaying, showToast]);
+  }, [
+    armStallRecovery,
+    clearAutoResumeTimer,
+    clearStallTimer,
+    currentTrack,
+    isPlaying,
+    persistPlaybackSession,
+    recoverStreamAtPosition,
+    showToast,
+  ]);
 
   const seekTo = useCallback(
     (seconds: number) => {
@@ -804,27 +1286,139 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
       if (audioRef.current && Number.isFinite(seconds)) {
-        audioRef.current.currentTime = seconds;
-        setCurrentTime(seconds);
+        const safeSeconds = Math.max(0, seconds);
+        currentTimeRef.current = safeSeconds;
+        setCurrentTime(safeSeconds);
+        if (audioRef.current.readyState >= 1) {
+          audioRef.current.currentTime = safeSeconds;
+          pendingResumeTimeRef.current = null;
+        } else {
+          pendingResumeTimeRef.current = safeSeconds;
+        }
+        persistPlaybackSession(safeSeconds);
       }
     },
-    [showToast]
+    [persistPlaybackSession, showToast]
   );
 
-  // Silent Auto-Queue top-up when queue finishes or is empty
-  const fillAutoQueue = useCallback(async (): Promise<Track[]> => {
-    try {
-      const vibe = weatherVibe?.vibeQuery || 'Arijit Singh';
-      const recs = await musicApiService.search(vibe);
-      if (recs.length > 0) {
-        registerTracks(recs);
-        return recs;
+  /**
+   * Spotify-style Never-Ending Radio Queue engine:
+   * Fetches fresh similar tracks based on the current/last track, deduplicates against queue + history,
+   * appends seamlessly to the queue, and trims old played entries so the queue runs indefinitely.
+   */
+  const appendEndlessTracks = useCallback(
+    async (seedTrackOverride?: Track | null): Promise<Track[]> => {
+      if (autoplayFetchingPromiseRef.current) {
+        return autoplayFetchingPromiseRef.current;
       }
-    } catch {
-      // ignore
+
+      const promise = (async () => {
+        setIsLoadingAutoplay(true);
+        try {
+          const seed =
+            seedTrackOverride ||
+            currentTrackRef.current ||
+            queueRef.current[queueRef.current.length - 1] ||
+            CURATED_CATALOG[0];
+
+          const exclude = [
+            ...queueRef.current,
+            ...priorityQueueRef.current,
+            ...playedHistoryStackRef.current.slice(-50),
+            ...(currentTrackRef.current ? [currentTrackRef.current] : []),
+          ];
+
+          const batchIdx = autoplayBatchRef.current++;
+          const recs = await musicApiService.getAutoplayRecommendations(seed, exclude, batchIdx);
+
+          if (recs.length > 0) {
+            registerTracks(recs);
+            const additions = isShuffledRef.current ? fisherYatesShuffle(recs) : recs;
+
+            // Trim very old played items far behind queueIndex so 1000+ song sessions stay fast
+            let active = [...queueRef.current];
+            let curIdx = queueIndexRef.current;
+            if (active.length > 140 && curIdx > 40) {
+              const trimCount = curIdx - 30;
+              active = active.slice(trimCount);
+              curIdx -= trimCount;
+            }
+
+            const existingIds = new Set(active.map((t) => t.id));
+            const uniqueAdditions = additions.filter((t) => !existingIds.has(t.id));
+            const nextQueue = [...active, ...uniqueAdditions];
+
+            queueRef.current = nextQueue;
+            queueIndexRef.current = curIdx;
+            originalQueueRef.current = [...originalQueueRef.current, ...uniqueAdditions];
+            setQueue(nextQueue);
+            setQueueIndex(curIdx);
+
+            // Warm-preload the immediate next song if priority queue is empty
+            const immediateNext = priorityQueueRef.current[0] || nextQueue[curIdx + 1];
+            if (immediateNext) {
+              audioEngine.preloadNextTrack(immediateNext);
+            }
+            return uniqueAdditions;
+          }
+          return [];
+        } catch {
+          return [];
+        } finally {
+          setIsLoadingAutoplay(false);
+          autoplayFetchingPromiseRef.current = null;
+        }
+      })();
+
+      autoplayFetchingPromiseRef.current = promise;
+      return promise;
+    },
+    [registerTracks]
+  );
+
+  const maybeTopUpEndlessQueue = useCallback(
+    (seedTrackOverride?: Track | null) => {
+      if (!endlessQueueEnabledRef.current || repeatModeRef.current !== 'off') return;
+      const remaining = queueRef.current.length - 1 - queueIndexRef.current;
+      if (remaining <= 5) {
+        appendEndlessTracks(seedTrackOverride).catch(() => {});
+      }
+    },
+    [appendEndlessTracks]
+  );
+
+  const maybeTopUpEndlessQueueRef = useRef(maybeTopUpEndlessQueue);
+  maybeTopUpEndlessQueueRef.current = maybeTopUpEndlessQueue;
+
+  const loadMoreAutoplay = useCallback(async () => {
+    const added = await appendEndlessTracks(currentTrackRef.current);
+    if (added.length > 0) {
+      showToast(`Added ${added.length} similar tracks to Autoplay`);
     }
-    return CURATED_CATALOG;
-  }, [registerTracks, weatherVibe]);
+  }, [appendEndlessTracks, showToast]);
+
+  const setEndlessQueueEnabled = useCallback(
+    (enabled: boolean) => {
+      endlessQueueEnabledRef.current = enabled;
+      setEndlessQueueEnabledState(enabled);
+      try {
+        localStorage.setItem(STORAGE_KEY_ENDLESS_QUEUE, String(enabled));
+      } catch {
+        // ignore
+      }
+      if (enabled) {
+        maybeTopUpEndlessQueue(currentTrackRef.current);
+        showToast('Never-Ending Autoplay ON · Plays similar songs automatically');
+      } else {
+        showToast('Never-Ending Autoplay OFF · Stops at end of queue');
+      }
+    },
+    [maybeTopUpEndlessQueue, showToast]
+  );
+
+  const toggleEndlessQueue = useCallback(() => {
+    setEndlessQueueEnabled(!endlessQueueEnabledRef.current);
+  }, [setEndlessQueueEnabled]);
 
   const nextTrack = useCallback(async () => {
     const cur = currentTrackRef.current;
@@ -841,16 +1435,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const fallbackUpNext = restPriority[0] || queueRef.current[queueIndexRef.current + 1] || null;
       await startAudioPlayback(nextUp, 0, fallbackUpNext);
+      maybeTopUpEndlessQueue(nextUp);
       return;
     }
 
-    // 2. Otherwise step sequentially through the Context Queue (which is already Fisher-Yates ordered if shuffled!)
+    // 2. Otherwise step sequentially through the Context + Endless Autoplay Queue
     let activeQueue = queueRef.current;
-    if (activeQueue.length === 0) {
-      activeQueue = await fillAutoQueue();
-      originalQueueRef.current = [...activeQueue];
-      queueRef.current = activeQueue;
-      setQueue(activeQueue);
+    if (activeQueue.length === 0 && (endlessQueueEnabledRef.current || repeatModeRef.current === 'all')) {
+      await appendEndlessTracks(cur);
+      activeQueue = queueRef.current;
     }
 
     let nextIdx = queueIndexRef.current + 1;
@@ -869,22 +1462,30 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           setQueue(activeQueue);
         }
         nextIdx = 0;
-      } else {
-        const extra = await fillAutoQueue();
-        const uniqueExtra = extra.filter((e) => !activeQueue.some((q) => q.id === e.id));
-        if (uniqueExtra.length > 0) {
-          const additions = isShuffledRef.current ? fisherYatesShuffle(uniqueExtra) : uniqueExtra;
-          activeQueue = [...activeQueue, ...additions];
-          originalQueueRef.current = [...originalQueueRef.current, ...uniqueExtra];
-          queueRef.current = activeQueue;
-          setQueue(activeQueue);
-        } else {
+      } else if (endlessQueueEnabledRef.current) {
+        const prevLen = activeQueue.length;
+        await appendEndlessTracks(cur);
+        activeQueue = queueRef.current;
+        if (activeQueue.length > prevLen) {
+          nextIdx = Math.max(0, prevLen);
+        } else if (activeQueue.length > 0) {
           nextIdx = 0;
         }
+      } else {
+        // Autoplay OFF & Repeat OFF: stop cleanly at end of queue like Spotify
+        shouldBePlayingRef.current = false;
+        if (audioRef.current) {
+          audioRef.current.pause();
+        }
+        setIsPlaying(false);
+        showToast('Reached end of queue');
+        return;
       }
     }
 
-    const boundedIdx = nextIdx % Math.max(1, activeQueue.length);
+    if (activeQueue.length === 0) return;
+
+    const boundedIdx = nextIdx % activeQueue.length;
     queueIndexRef.current = boundedIdx;
     setQueueIndex(boundedIdx);
 
@@ -894,8 +1495,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         priorityQueueRef.current[0] ||
         activeQueue[(boundedIdx + 1) % Math.max(1, activeQueue.length)];
       await startAudioPlayback(nextItem, 0, upcoming);
+      maybeTopUpEndlessQueue(nextItem);
     }
-  }, [fillAutoQueue, startAudioPlayback]);
+  }, [appendEndlessTracks, maybeTopUpEndlessQueue, showToast, startAudioPlayback]);
 
   const prevTrack = useCallback(async () => {
     if (currentTime > 3) {
@@ -978,10 +1580,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       } catch {
         // ignore
       }
-      showToast(next === 'all' ? 'Repeat all active' : next === 'one' ? 'Repeating current song' : 'Repeat off');
+      if (next === 'off') {
+        maybeTopUpEndlessQueue(currentTrackRef.current);
+      }
+      showToast(
+        next === 'all'
+          ? 'Repeat all active'
+          : next === 'one'
+            ? 'Repeating current song'
+            : endlessQueueEnabledRef.current
+              ? 'Repeat off · Endless Autoplay active'
+              : 'Repeat off'
+      );
       return next;
     });
-  }, [showToast]);
+  }, [maybeTopUpEndlessQueue, showToast]);
 
   /**
    * Spotify "Add to Queue": Appends to the end of Priority Queue ("Next in Queue") in FIFO order.
@@ -1071,6 +1684,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       queueRef.current = copy;
       setQueue(copy);
       showToast(`Removed "${removed.title}" from Up Next`);
+      maybeTopUpEndlessQueueRef.current?.(currentTrackRef.current);
     },
     [showToast]
   );
@@ -1108,6 +1722,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setQueueIndex(targetIdx);
       const upcoming = priorityQueueRef.current[0] || active[targetIdx + 1] || null;
       await startAudioPlayback(chosen, 0, upcoming);
+      maybeTopUpEndlessQueueRef.current?.(chosen);
     },
     [startAudioPlayback]
   );
@@ -1155,8 +1770,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       trackMapRef.current.set(track.id, track);
       setCurrentTrack(track);
     }
+    shouldBePlayingRef.current = playing;
     setIsPlaying(playing);
     if (typeof timeSec === 'number') setCurrentTime(timeSec);
+    if (playing && track) {
+      adaptiveAudioEngine.onTrackStarted(track);
+    }
   }, []);
 
   // Register Party Sync external playback hooks
@@ -1315,14 +1934,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [showToast]
   );
 
-  // Studio EQ & Mastering
+  // Studio EQ, Mastering & Adaptive Autopilot Controls
   const updateEq = useCallback((nextEq: EqSettings) => {
+    adaptiveAudioEngine.notifyManualOverride(currentTrackRef.current?.id);
     audioEngine.updateEq(nextEq);
     setEqSettingsState({ ...audioEngine.eqSettings });
   }, []);
 
   const applyEqPreset = useCallback(
     (presetName: string) => {
+      adaptiveAudioEngine.notifyManualOverride(currentTrackRef.current?.id);
       audioEngine.applyEqPreset(presetName);
       setEqSettingsState({ ...audioEngine.eqSettings });
       showToast(`EQ Preset: ${presetName}`);
@@ -1330,10 +1951,41 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [showToast]
   );
 
+  const resetAudioToBypass = useCallback(() => {
+    adaptiveAudioEngine.notifyManualOverride(currentTrackRef.current?.id);
+    audioEngine.applyEqPreset('Flat');
+    audioEngine.updateMasterSettings({
+      normalizeVolume: false,
+      tubeSaturation: false,
+      subBassExciter: 0,
+      trebleExciter: 0,
+    });
+    audioEngine.setSpatialWidth(1.0, 250);
+    setEqSettingsState({ ...audioEngine.eqSettings });
+    setMasterSettingsState({ ...audioEngine.masterSettings });
+    showToast('Hardware Bypass active for this track');
+  }, [showToast]);
+
   const updateMasterSettings = useCallback((settings: Partial<AudioMasterSettings>) => {
+    adaptiveAudioEngine.notifyManualOverride(currentTrackRef.current?.id);
     audioEngine.updateMasterSettings(settings);
     setMasterSettingsState({ ...audioEngine.masterSettings });
   }, []);
+
+  const setAutopilotEnabled = useCallback(
+    (enabled: boolean) => {
+      const synced = adaptiveAudioEngine.setEnabled(enabled);
+      setAutopilotEnabledState(enabled);
+      setEqSettingsState(synced.eq);
+      setMasterSettingsState(synced.master);
+      showToast(
+        enabled
+          ? 'Adaptive Sound Autopilot enabled'
+          : 'Adaptive Sound Autopilot off · Manual DSP restored'
+      );
+    },
+    [showToast]
+  );
 
   const setAudioQuality = useCallback(
     (quality: AudioQualityTier) => {
@@ -1360,18 +2012,87 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsQrModalOpen(true);
   }, []);
 
-  // Audio element listeners + 3-tier recovery
+  // MediaSession integration so mobile/desktop browsers never suspend background playback
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !currentTrack) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: currentTrack.title,
+        artist: currentTrack.artist,
+        album: currentTrack.album || 'Harmonix',
+        artwork: currentTrack.artwork
+          ? [{ src: currentTrack.artwork, sizes: '500x500', type: 'image/jpeg' }]
+          : [],
+      });
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (!isPlaying) {
+          togglePlayPause();
+        } else if (audioRef.current && audioRef.current.paused) {
+          shouldBePlayingRef.current = true;
+          audioEngine.ensureAudioContext().catch(() => {});
+          audioRef.current.play().catch(() => {});
+        }
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        shouldBePlayingRef.current = false;
+        clearAutoResumeTimer();
+        clearStallTimer();
+        const exactPos =
+          audioRef.current && audioRef.current.readyState >= 1 && Number.isFinite(audioRef.current.currentTime)
+            ? audioRef.current.currentTime
+            : currentTimeRef.current;
+        if (audioRef.current) audioRef.current.pause();
+        currentTimeRef.current = exactPos;
+        setCurrentTime(exactPos);
+        setIsPlaying(false);
+        persistPlaybackSession(exactPos);
+      });
+      navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
+      navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number') seekTo(details.seekTime);
+      });
+    } catch {
+      // ignore unsupported MediaSession actions
+    }
+  }, [
+    clearAutoResumeTimer,
+    clearStallTimer,
+    currentTrack,
+    isPlaying,
+    nextTrack,
+    persistPlaybackSession,
+    prevTrack,
+    seekTo,
+    togglePlayPause,
+  ]);
+
+  // Audio element listeners + Mid-song stall/pause auto-resume + 3-tier recovery
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
 
     const onTimeUpdate = () => {
-      setCurrentTime(el.currentTime);
+      // Never let a browser reset/preload tick clobber the restored timestamp while paused
+      if (pendingResumeTimeRef.current !== null && el.paused) {
+        return;
+      }
+      const pos = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+      currentTimeRef.current = pos;
+      setCurrentTime(pos);
       if (Number.isFinite(el.duration) && el.duration > 0) {
+        durationRef.current = el.duration;
         setDuration(el.duration);
       }
-      if (el.readyState >= 3) {
+      if (el.readyState >= 3 && !el.paused) {
         clearStallTimer();
+        if (pendingResumeTimeRef.current !== null && pos >= 0.5) {
+          pendingResumeTimeRef.current = null;
+        }
+      }
+      if (!el.paused && Date.now() - lastSessionSaveAtRef.current >= 2000) {
+        persistPlaybackSession(pos);
       }
     };
 
@@ -1379,17 +2100,88 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearStallTimer();
     };
 
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
+    const onPlaying = () => {
+      clearStallTimer();
+      clearAutoResumeTimer();
+      setIsPlaying(true);
+    };
+
+    const onWaitingOrStalled = () => {
+      const track = currentTrackRef.current;
+      if (!track || el.ended) return;
+      if (shouldBePlayingRef.current && !partySyncService.getSnapshot().inRoom) {
+        armStallRecovery(track);
+      }
+    };
+
+    const onPause = () => {
+      if (
+        shouldBePlayingRef.current &&
+        !el.ended &&
+        !partySyncService.getSnapshot().inRoom
+      ) {
+        // Unexpected mid-song pause caused by browser focus/buffer/AudioContext hiccup -> auto-resume
+        clearAutoResumeTimer();
+        autoResumeTimerRef.current = setTimeout(async () => {
+          if (
+            shouldBePlayingRef.current &&
+            el.paused &&
+            !el.ended &&
+            !partySyncService.getSnapshot().inRoom &&
+            !isRecoveringStreamRef.current
+          ) {
+            try {
+              await audioEngine.ensureAudioContext();
+              await el.play();
+              setIsPlaying(true);
+            } catch {
+              const activeTrack = currentTrackRef.current;
+              if (activeTrack) {
+                await recoverStreamAtPosition(activeTrack, el.currentTime);
+              }
+            }
+          }
+        }, 180);
+        return;
+      }
+      setIsPlaying(false);
+      if (!el.ended) {
+        const pos =
+          pendingResumeTimeRef.current !== null
+            ? pendingResumeTimeRef.current
+            : el.readyState >= 1 && Number.isFinite(el.currentTime)
+              ? el.currentTime
+              : currentTimeRef.current;
+        persistPlaybackSession(pos);
+      }
+    };
+
+    const onVisibilityOrFocus = () => {
+      if (
+        shouldBePlayingRef.current &&
+        !el.ended &&
+        !partySyncService.getSnapshot().inRoom
+      ) {
+        audioEngine.ensureAudioContext().catch(() => {});
+        if (el.paused && !isRecoveringStreamRef.current) {
+          el.play().catch(() => {});
+        }
+      }
+    };
 
     const onEnded = () => {
       clearStallTimer();
+      clearAutoResumeTimer();
       if (partySyncService.getSnapshot().inRoom) {
+        shouldBePlayingRef.current = false;
         setIsPlaying(false);
         return;
       }
       if (repeatMode === 'one') {
+        shouldBePlayingRef.current = true;
         el.currentTime = 0;
+        currentTimeRef.current = 0;
+        persistPlaybackSession(0);
         el.play().catch(console.error);
       } else {
         nextTrack();
@@ -1397,47 +2189,61 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onError = async () => {
-      if (!currentTrack) {
+      const track = currentTrackRef.current;
+      if (!track) {
+        shouldBePlayingRef.current = false;
         setIsPlaying(false);
         return;
       }
       if (el.src && el.src.startsWith('blob:') && recoveryTierRef.current >= 4) {
+        shouldBePlayingRef.current = false;
         setIsPlaying(false);
         return;
       }
 
       if (recoveryTierRef.current < 4) {
-        recoveryTierRef.current += 1;
-        try {
-          const recovered = await audioEngine.recoverNextStreamTier(currentTrack, recoveryTierRef.current);
-          el.src = recovered;
-          await el.play();
-          setIsPlaying(true);
-          return;
-        } catch {
-          // escalate on next error
-        }
+        const resumeAt = pendingResumeTimeRef.current ?? el.currentTime;
+        const ok = await recoverStreamAtPosition(track, resumeAt);
+        if (ok) return;
       }
+      shouldBePlayingRef.current = false;
       setIsPlaying(false);
     };
 
     el.addEventListener('timeupdate', onTimeUpdate);
     el.addEventListener('canplay', onCanPlay);
-    el.addEventListener('play', onPlay);
+    el.addEventListener('playing', onPlaying);
+    el.addEventListener('waiting', onWaitingOrStalled);
+    el.addEventListener('stalled', onWaitingOrStalled);
     el.addEventListener('pause', onPause);
     el.addEventListener('ended', onEnded);
     el.addEventListener('error', onError);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('focus', onVisibilityOrFocus);
 
     return () => {
       clearStallTimer();
+      clearAutoResumeTimer();
       el.removeEventListener('timeupdate', onTimeUpdate);
       el.removeEventListener('canplay', onCanPlay);
-      el.removeEventListener('play', onPlay);
+      el.removeEventListener('playing', onPlaying);
+      el.removeEventListener('waiting', onWaitingOrStalled);
+      el.removeEventListener('stalled', onWaitingOrStalled);
       el.removeEventListener('pause', onPause);
       el.removeEventListener('ended', onEnded);
       el.removeEventListener('error', onError);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('focus', onVisibilityOrFocus);
     };
-  }, [nextTrack, repeatMode, currentTrack]);
+  }, [
+    armStallRecovery,
+    clearAutoResumeTimer,
+    clearStallTimer,
+    nextTrack,
+    persistPlaybackSession,
+    recoverStreamAtPosition,
+    repeatMode,
+  ]);
 
   // Verify full length check utility stays wired cleanly
   void isFullLengthStreamUrl;
@@ -1488,6 +2294,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         jumpToUpNext,
         reshuffleUpNext,
         getUpcomingNextTrack,
+        endlessQueueEnabled,
+        setEndlessQueueEnabled,
+        toggleEndlessQueue,
+        isLoadingAutoplay,
+        loadMoreAutoplay,
         setCurrentTrackMetadata,
         syncExternalPlayState,
 
@@ -1513,10 +2324,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         eqSettings,
         updateEq,
         applyEqPreset,
+        resetAudioToBypass,
         masterSettings,
         updateMasterSettings,
         audioQuality,
         setAudioQuality,
+        autopilotEnabled,
+        setAutopilotEnabled,
+        autopilotYieldedForTrack,
 
         heartRateBpm,
         weatherVibe,
@@ -1545,7 +2360,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         showToast,
       }}
     >
-      <audio ref={audioRef} preload="metadata" />
+      <audio ref={audioRef} preload="auto" />
       {children}
     </PlayerContext.Provider>
   );

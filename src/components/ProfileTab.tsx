@@ -3,6 +3,7 @@ import {
   AudioLines,
   Check,
   HardDrive,
+  Infinity as InfinityIcon,
   Moon,
   ShieldCheck,
   Sliders,
@@ -26,6 +27,10 @@ export const ProfileTab: React.FC = () => {
     updateMasterSettings,
     audioQuality,
     setAudioQuality,
+    autopilotEnabled,
+    setAutopilotEnabled,
+    endlessQueueEnabled,
+    setEndlessQueueEnabled,
     showToast,
     refreshCachedTracks,
   } = usePlayer();
@@ -82,6 +87,74 @@ export const ProfileTab: React.FC = () => {
         >
           {theme === 'dark' ? <Sun className="w-4 h-4 text-[#E5C16C]" /> : <Moon className="w-4 h-4 text-[#004D40]" />}
           <span>{theme === 'dark' ? 'Switch to Frozen Lagoon' : 'Switch to Velvet Neon'}</span>
+        </button>
+      </div>
+
+      {/* Adaptive Sound Autopilot */}
+      <div className="p-5 rounded-3xl border bg-white/75 dark:bg-white/5 border-[#B2EBF2] dark:border-white/10 flex items-center justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-2xl bg-[#26c6da]/15 dark:bg-[#d946ef]/15 text-[#00897B] dark:text-[#22d3ee] flex items-center justify-center shrink-0">
+            <AudioLines className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-sm font-extrabold">Adaptive Sound Autopilot</h3>
+            <p className="text-xs opacity-75 mt-0.5 leading-snug">
+              Automatically balances 6-Band EQ, mastering, and buffer stability for each track
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={autopilotEnabled}
+          aria-label="Adaptive Sound Autopilot"
+          onClick={() => setAutopilotEnabled(!autopilotEnabled)}
+          className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+            autopilotEnabled
+              ? 'bg-gradient-to-r from-[#26c6da] to-[#00897B] dark:from-[#d946ef] dark:to-[#22d3ee]'
+              : 'bg-black/20 dark:bg-white/15'
+          }`}
+        >
+          <span
+            className={`inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition-transform ${
+              autopilotEnabled ? 'translate-x-7' : 'translate-x-1'
+            }`}
+          />
+        </button>
+      </div>
+
+      {/* Endless Queue Autoplay */}
+      <div className="p-5 rounded-3xl border bg-white/75 dark:bg-white/5 border-[#B2EBF2] dark:border-white/10 flex items-center justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-2xl bg-[#26c6da]/15 dark:bg-[#22d3ee]/15 text-[#00897B] dark:text-[#22d3ee] flex items-center justify-center shrink-0">
+            <InfinityIcon className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-sm font-extrabold">Endless Queue Autoplay</h3>
+            <p className="text-xs opacity-75 mt-0.5 leading-snug">
+              Keep playing similar tracks automatically when your queue ends
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={endlessQueueEnabled}
+          aria-label="Endless Queue Autoplay"
+          onClick={() => setEndlessQueueEnabled(!endlessQueueEnabled)}
+          className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+            endlessQueueEnabled
+              ? 'bg-gradient-to-r from-[#26c6da] to-[#00897B] dark:from-[#d946ef] dark:to-[#22d3ee]'
+              : 'bg-black/20 dark:bg-white/15'
+          }`}
+        >
+          <span
+            className={`inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition-transform ${
+              endlessQueueEnabled ? 'translate-x-7' : 'translate-x-1'
+            }`}
+          />
         </button>
       </div>
 
@@ -217,7 +290,9 @@ export const ProfileTab: React.FC = () => {
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
           <span>Audio Pipeline</span>
         </div>
-        <p>Default Mode: Hardware Stereo Bypass (Zero Graph Overhead)</p>
+        <p>
+          Mode: {autopilotEnabled ? 'Adaptive Sound Autopilot (Active)' : 'Manual / Hardware Stereo Bypass'}
+        </p>
         <p>EQ Profile: {eqSettings.presetName} (60Hz / 230Hz / 910Hz / 3.6kHz / 8kHz / 14kHz)</p>
       </div>
     </div>

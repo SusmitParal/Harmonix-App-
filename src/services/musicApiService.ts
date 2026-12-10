@@ -746,6 +746,151 @@ class MusicApiService {
   }
 
   /**
+   * Spotify-style Never-Ending Radio / Autoplay recommendations:
+   * Fetches fresh, full-length tracks matched to the current song's artist, mood, and genre
+   * while rotating paginated queries and filtering out already-played or queued tracks.
+   */
+  public async getAutoplayRecommendations(
+    seedTrack: Track | null,
+    excludeTracks: Track[],
+    batchNumber = 0
+  ): Promise<Track[]> {
+    const excludeIds = new Set<string>(excludeTracks.map((t) => t.id));
+    const excludeKeys = new Set<string>(
+      excludeTracks.map((t) => normalizeTrackIdentity(t.title, t.artist))
+    );
+
+    const primaryArtist = (seedTrack?.artist || 'Arijit Singh').split(',')[0].trim();
+    const seedText = `${seedTrack?.title || ''} ${seedTrack?.artist || ''} ${seedTrack?.genre || ''} ${seedTrack?.language || ''}`.toLowerCase();
+
+    let radioSeeds: string[];
+    if (/(arijit|pritam|atif|shreya|jubin|armaan|darshan|sachin|vishal|hindi|bollywood)/.test(seedText)) {
+      radioSeeds = [
+        primaryArtist,
+        'Atif Aslam',
+        'Jubin Nautiyal',
+        'Shreya Ghoshal',
+        'Pritam hits',
+        'Armaan Malik',
+        'Darshan Raval',
+        'Mohit Chauhan',
+        'KK hits',
+        'Bollywood romantic hits',
+      ];
+    } else if (/(diljit|ap dhillon|karan aujla|shubh|badshah|honey singh|sidhu|punjabi)/.test(seedText)) {
+      radioSeeds = [
+        primaryArtist,
+        'AP Dhillon',
+        'Karan Aujla',
+        'Diljit Dosanjh',
+        'Shubh',
+        'Harrdy Sandhu',
+        'Guru Randhawa',
+        'Punjabi top hits',
+      ];
+    } else if (/(alan walker|marshmello|kygo|martin garrix|calvin harris|david guetta|avicii|chainsmokers|edm|synth|electro|dance)/.test(seedText)) {
+      radioSeeds = [
+        primaryArtist,
+        'Alan Walker',
+        'Marshmello',
+        'Kygo',
+        'Martin Garrix',
+        'The Chainsmokers',
+        'Calvin Harris',
+        'Avicii',
+        'David Guetta',
+      ];
+    } else if (/(taylor swift|billie eilish|weeknd|harry styles|dua lipa|ed sheeran|olivia rodrigo|ariana|justin bieber|charlie puth|english|pop)/.test(seedText)) {
+      radioSeeds = [
+        primaryArtist,
+        'The Weeknd',
+        'Taylor Swift',
+        'Billie Eilish',
+        'Dua Lipa',
+        'Harry Styles',
+        'Ed Sheeran',
+        'Olivia Rodrigo',
+        'Charlie Puth',
+        'Shawn Mendes',
+      ];
+    } else if (/(lofi|lo-fi|acoustic|instrumental|ambient|chill|guitar|piano)/.test(seedText)) {
+      radioSeeds = [
+        primaryArtist,
+        'lofi chill beats',
+        'acoustic guitar instrumental',
+        'chillhop study',
+        'midnight lofi',
+        'indian acoustic unplugged',
+      ];
+    } else {
+      radioSeeds = [
+        primaryArtist,
+        seedTrack?.genre || 'trending hits',
+        'Arijit Singh',
+        'The Weeknd',
+        'Taylor Swift',
+        'Alan Walker',
+        'Top Hits 2024',
+      ];
+    }
+
+    const q1 = radioSeeds[batchNumber % radioSeeds.length];
+    const q2 = radioSeeds[(batchNumber + 3) % radioSeeds.length];
+    const pageHint = 1 + Math.floor(batchNumber / Math.max(1, radioSeeds.length));
+
+    const collected: Track[] = [];
+    const tryAdd = (candidate: Track) => {
+      if (!candidate || candidate.duration < MIN_FULL_LENGTH_DURATION_SEC) return;
+      if (!isFullLengthStreamUrl(candidate.streamUrl)) return;
+      const key = normalizeTrackIdentity(candidate.title, candidate.artist);
+      if (excludeIds.has(candidate.id) || excludeKeys.has(key)) return;
+      excludeIds.add(candidate.id);
+      excludeKeys.add(key);
+      collected.push({ ...candidate, isAutoplay: true });
+    };
+
+    try {
+      const [batchA, batchB] = await Promise.allSettled([
+        this.search(q1, pageHint),
+        q2 !== q1 ? this.search(q2, 1) : Promise.resolve([] as Track[]),
+      ]);
+
+      if (batchA.status === 'fulfilled') batchA.value.forEach(tryAdd);
+      if (batchB.status === 'fulfilled') batchB.value.forEach(tryAdd);
+    } catch {
+      // Fall back to curated offline/local catalog below
+    }
+
+    // Lightly shuffle fresh recommendations so every autoplay session feels organic
+    for (let i = collected.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [collected[i], collected[j]] = [collected[j], collected[i]];
+    }
+
+    if (collected.length < 8) {
+      const fallbackPool = [...CURATED_CATALOG];
+      for (let i = fallbackPool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [fallbackPool[i], fallbackPool[j]] = [fallbackPool[j], fallbackPool[i]];
+      }
+      fallbackPool.forEach(tryAdd);
+    }
+
+    // Extreme fallback: if every curated track has been heard offline with no internet, cycle cleanly
+    if (collected.length === 0) {
+      const lastId = seedTrack?.id;
+      const recycle = CURATED_CATALOG.filter((t) => t.id !== lastId);
+      for (let i = recycle.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [recycle[i], recycle[j]] = [recycle[j], recycle[i]];
+      }
+      return recycle.slice(0, 10).map((t) => ({ ...t, isAutoplay: true }));
+    }
+
+    return collected.slice(0, 16);
+  }
+
+  /**
    * Alias used by PlaylistGenerator, MoodMixer, and PlayTogetherTab
    */
   public async searchTracks(query: string): Promise<Track[]> {

@@ -126,6 +126,7 @@ streamRouter.get('/proxy-stream', async (req: Request, res: Response) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, Content-Type');
     res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     const acceptRanges = upstream.headers.get('accept-ranges');
@@ -144,30 +145,40 @@ streamRouter.get('/proxy-stream', async (req: Request, res: Response) => {
     }
 
     const reader = upstream.body.getReader();
-    const pump = async () => {
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && !res.writableEnded) {
-            res.write(Buffer.from(value));
-          }
-        }
-        if (!res.writableEnded) {
-          res.end();
-        }
-      } catch {
-        if (!res.writableEnded) {
-          res.end();
-        }
-      }
-    };
+    let clientClosed = false;
 
     req.on('close', () => {
+      clientClosed = true;
       reader.cancel().catch(() => {});
     });
 
-    await pump();
+    try {
+      while (!clientClosed && !res.writableEnded) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && !res.writableEnded) {
+          const canContinue = res.write(Buffer.from(value));
+          if (!canContinue) {
+            await new Promise<void>((resolve) => {
+              const finish = () => {
+                res.off('drain', finish);
+                res.off('close', finish);
+                resolve();
+              };
+              res.on('drain', finish);
+              res.on('close', finish);
+            });
+          }
+        }
+      }
+      if (!clientClosed && !res.writableEnded) {
+        res.end();
+      }
+    } catch {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
   } catch (err: any) {
     if (!res.headersSent) {
       res.status(502).json({
