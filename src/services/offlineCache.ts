@@ -1,7 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import { CachedSongRecord, Track } from '../types/music';
 import { isFullLengthStreamUrl, musicApiService } from './musicApiService';
-import { studioAudioSynthesizer } from './studioAudioSynthesizer';
 
 class HarmonixDB extends Dexie {
   cachedSongs!: Table<CachedSongRecord, string>;
@@ -91,7 +90,7 @@ class OfflineCacheService {
         }
       }
       if (!targetUrl) {
-        targetUrl = await studioAudioSynthesizer.getStudioUrlForTrack(song);
+        return false;
       }
 
       const urlsToTry = getProxiedOrDirectUrls(targetUrl);
@@ -126,16 +125,15 @@ class OfflineCacheService {
           } else {
             buffer = await res.arrayBuffer();
           }
-          if (buffer && buffer.byteLength > 0) break;
+          if (buffer && buffer.byteLength > 16384) break;
+          buffer = null;
         } catch {
           // try next candidate (e.g. /api/proxy-stream)
         }
       }
 
-      if (!buffer || buffer.byteLength === 0) {
-        const synthUrl = await studioAudioSynthesizer.getStudioUrlForTrack(song);
-        const synthRes = await fetch(synthUrl);
-        buffer = await synthRes.arrayBuffer();
+      if (!buffer || buffer.byteLength <= 16384) {
+        return false;
       }
 
       onProgress?.(96);
@@ -214,6 +212,12 @@ class OfflineCacheService {
     if (!record?.audioData) return null;
 
     const mime = detectAudioMimeType(record.audioData);
+    // Evict any legacy synthesized WAV fallback from transient preload cache so real 320 kbps AAC plays
+    if (record.isPermanent === 0 && mime === 'audio/wav') {
+      harmonixDb.cachedSongs.delete(songId).catch(() => {});
+      return null;
+    }
+
     const blob = new Blob([record.audioData], { type: mime });
     const url = URL.createObjectURL(blob);
     objectUrlCache.set(songId, url);

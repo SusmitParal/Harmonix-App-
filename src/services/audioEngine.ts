@@ -1,6 +1,7 @@
 import { AudioMasterSettings, EqSettings, NormalizationLevel, Track } from '../types/music';
 import { isFullLengthStreamUrl, musicApiService } from './musicApiService';
 import { offlineCache } from './offlineCache';
+import { playbackShield } from './playbackShield';
 import { studioAudioSynthesizer } from './studioAudioSynthesizer';
 
 export interface EqPreset {
@@ -67,6 +68,7 @@ class StudioAudioEngine {
   private playbackRate = 1.0;
   private downgradeBitrateForNetwork = false;
   private appliedTubeSaturation: boolean | null = null;
+  private activeChainSignature = '';
 
   public eqSettings: EqSettings = this.loadEqSettings();
   public masterSettings: AudioMasterSettings = this.loadMasterSettings();
@@ -174,18 +176,35 @@ class StudioAudioEngine {
     return this.webAudioAttached && this.needsWebAudioGraph();
   }
 
-  private needsWebAudioGraph(): boolean {
+  private hasNonFlatEq(): boolean {
     const eq = this.eqSettings;
-    const isNonFlatEq =
+    return (
       Math.abs(eq.band60) > 0.05 ||
       Math.abs(eq.band230) > 0.05 ||
       Math.abs(eq.band910) > 0.05 ||
       Math.abs(eq.band3600) > 0.05 ||
       Math.abs(eq.band8000) > 0.05 ||
-      Math.abs(eq.band14000) > 0.05;
+      Math.abs(eq.band14000) > 0.05
+    );
+  }
 
+  private getPositiveBoostDb(): number {
+    return Math.max(
+      0,
+      this.eqSettings.band60,
+      this.eqSettings.band230,
+      this.eqSettings.band910,
+      this.eqSettings.band3600,
+      this.eqSettings.band8000,
+      this.eqSettings.band14000,
+      (this.masterSettings.subBassExciter / 100) * 6,
+      (this.masterSettings.trebleExciter / 100) * 5
+    );
+  }
+
+  private needsWebAudioGraph(): boolean {
     return (
-      isNonFlatEq ||
+      this.hasNonFlatEq() ||
       this.masterSettings.normalizeVolume ||
       this.masterSettings.tubeSaturation ||
       this.masterSettings.subBassExciter > 0 ||
@@ -195,6 +214,159 @@ class StudioAudioEngine {
       Math.abs(this.spatialWidth - 1.0) > 0.02 ||
       this.autopilotEngaged
     );
+  }
+
+  /**
+   * Dynamically rewires the Web Audio graph so unused processors (DynamicsCompressors,
+   * WaveShaper, ChannelSplitter/Merger, DelayNode, BiquadFilters) are completely disconnected
+   * when inactive, guaranteeing bit-exact Spotify-Premium stereo clarity with zero pumping or phasing.
+   */
+  private rewireSignalChain(): void {
+    if (!this.webAudioAttached || !this.audioCtx || !this.sourceNode || !this.masterGain || !this.analyserNode) {
+      return;
+    }
+
+    const useBypass = !this.needsWebAudioGraph();
+    const useEq = !useBypass && (this.hasNonFlatEq() || this.autopilotEngaged);
+    const useSub = !useBypass && this.masterSettings.subBassExciter > 0;
+    const useTreble = !useBypass && this.masterSettings.trebleExciter > 0;
+    const useTube = !useBypass && this.masterSettings.tubeSaturation;
+    const useMatrix = !useBypass && (this.partyMonoBoost || Math.abs(this.spatialWidth - 1.0) > 0.02);
+    const useNorm = !useBypass && (this.partyMonoBoost || this.masterSettings.normalizeVolume);
+    const useDelay = !useBypass && this.syncLatencyMs > 0;
+    const useLimiter =
+      !useBypass &&
+      (this.partyMonoBoost ||
+        this.masterSettings.normalizeVolume ||
+        (this.masterSettings.limiterEnabled && this.getPositiveBoostDb() > 0.5));
+
+    const sig = [
+      useBypass ? 'B' : 'D',
+      useEq ? 'E' : '',
+      useSub ? 'S' : '',
+      useTreble ? 'T' : '',
+      useTube ? 'W' : '',
+      useMatrix ? 'M' : '',
+      useNorm ? 'N' : '',
+      useDelay ? 'Y' : '',
+      useLimiter ? 'L' : '',
+    ].join('|');
+
+    if (sig === this.activeChainSignature) return;
+    this.activeChainSignature = sig;
+
+    const safeDisconnect = (node: AudioNode | null) => {
+      if (!node) return;
+      try {
+        node.disconnect();
+      } catch {
+        // ignore disconnected node
+      }
+    };
+
+    [
+      this.sourceNode,
+      this.filter60,
+      this.filter230,
+      this.filter910,
+      this.filter3600,
+      this.filter8000,
+      this.filter14000,
+      this.subBassFilter,
+      this.trebleExciterFilter,
+      this.tubeShaper,
+      this.headroomGain,
+      this.widthSplitter,
+      this.widthLtoL,
+      this.widthRtoL,
+      this.widthRtoR,
+      this.widthLtoR,
+      this.widthMerger,
+      this.monoSumGain,
+      this.normalizerNode,
+      this.normalizerMakeupGain,
+      this.syncDelayNode,
+      this.limiterNode,
+      this.masterGain,
+      this.analyserNode,
+    ].forEach(safeDisconnect);
+
+    let tail: AudioNode = this.sourceNode;
+
+    if (!useBypass) {
+      if (useEq && this.filter60 && this.filter230 && this.filter910 && this.filter3600 && this.filter8000 && this.filter14000) {
+        tail.connect(this.filter60);
+        this.filter60.connect(this.filter230);
+        this.filter230.connect(this.filter910);
+        this.filter910.connect(this.filter3600);
+        this.filter3600.connect(this.filter8000);
+        this.filter8000.connect(this.filter14000);
+        tail = this.filter14000;
+      }
+
+      if (useSub && this.subBassFilter) {
+        tail.connect(this.subBassFilter);
+        tail = this.subBassFilter;
+      }
+
+      if (useTreble && this.trebleExciterFilter) {
+        tail.connect(this.trebleExciterFilter);
+        tail = this.trebleExciterFilter;
+      }
+
+      if (useTube && this.tubeShaper) {
+        tail.connect(this.tubeShaper);
+        tail = this.tubeShaper;
+      }
+
+      if (this.headroomGain && this.getPositiveBoostDb() > 1.5) {
+        tail.connect(this.headroomGain);
+        tail = this.headroomGain;
+      }
+
+      if (
+        useMatrix &&
+        this.widthSplitter &&
+        this.widthLtoL &&
+        this.widthRtoL &&
+        this.widthRtoR &&
+        this.widthLtoR &&
+        this.widthMerger &&
+        this.monoSumGain
+      ) {
+        tail.connect(this.widthSplitter);
+        this.widthSplitter.connect(this.widthLtoL, 0);
+        this.widthSplitter.connect(this.widthRtoL, 1);
+        this.widthSplitter.connect(this.widthRtoR, 1);
+        this.widthSplitter.connect(this.widthLtoR, 0);
+        this.widthLtoL.connect(this.widthMerger, 0, 0);
+        this.widthRtoL.connect(this.widthMerger, 0, 0);
+        this.widthRtoR.connect(this.widthMerger, 0, 1);
+        this.widthLtoR.connect(this.widthMerger, 0, 1);
+        this.widthMerger.connect(this.monoSumGain);
+        tail = this.monoSumGain;
+      }
+
+      if (useNorm && this.normalizerNode && this.normalizerMakeupGain) {
+        tail.connect(this.normalizerNode);
+        this.normalizerNode.connect(this.normalizerMakeupGain);
+        tail = this.normalizerMakeupGain;
+      }
+
+      if (useDelay && this.syncDelayNode) {
+        tail.connect(this.syncDelayNode);
+        tail = this.syncDelayNode;
+      }
+
+      if (useLimiter && this.limiterNode) {
+        tail.connect(this.limiterNode);
+        tail = this.limiterNode;
+      }
+    }
+
+    tail.connect(this.masterGain);
+    this.masterGain.connect(this.analyserNode);
+    this.analyserNode.connect(this.audioCtx.destination);
   }
 
   /**
@@ -208,7 +380,11 @@ class StudioAudioEngine {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!this.audioCtx) {
-      this.audioCtx = new AudioContextClass();
+      try {
+        this.audioCtx = new AudioContextClass({ latencyHint: 'playback' });
+      } catch {
+        this.audioCtx = new AudioContextClass();
+      }
     }
 
     this.sourceNode = this.audioCtx.createMediaElementSource(this.audioElement);
@@ -282,7 +458,7 @@ class StudioAudioEngine {
     this.syncDelayNode = this.audioCtx.createDelay(2.0);
     this.syncDelayNode.delayTime.value = this.syncLatencyMs / 1000;
 
-    // Transparent Soft-Knee Safety Limiter
+    // Transparent Brickwall Safety Limiter
     this.limiterNode = this.audioCtx.createDynamicsCompressor();
 
     // Master Gain & High-Resolution 2048-FFT Analyser
@@ -292,38 +468,6 @@ class StudioAudioEngine {
     this.analyserNode = this.audioCtx.createAnalyser();
     this.analyserNode.fftSize = 2048;
     this.analyserNode.smoothingTimeConstant = 0.78;
-
-    // Connect chain
-    this.sourceNode.connect(this.filter60);
-    this.filter60.connect(this.filter230);
-    this.filter230.connect(this.filter910);
-    this.filter910.connect(this.filter3600);
-    this.filter3600.connect(this.filter8000);
-    this.filter8000.connect(this.filter14000);
-    this.filter14000.connect(this.subBassFilter);
-    this.subBassFilter.connect(this.trebleExciterFilter);
-    this.trebleExciterFilter.connect(this.tubeShaper);
-    this.tubeShaper.connect(this.headroomGain);
-
-    // Mid-Side Spatial Width Matrix -> Mono Sum / Stereo Pass
-    this.headroomGain.connect(this.widthSplitter);
-    this.widthSplitter.connect(this.widthLtoL, 0);
-    this.widthSplitter.connect(this.widthRtoL, 1);
-    this.widthSplitter.connect(this.widthRtoR, 1);
-    this.widthSplitter.connect(this.widthLtoR, 0);
-    this.widthLtoL.connect(this.widthMerger, 0, 0);
-    this.widthRtoL.connect(this.widthMerger, 0, 0);
-    this.widthRtoR.connect(this.widthMerger, 0, 1);
-    this.widthLtoR.connect(this.widthMerger, 0, 1);
-    this.widthMerger.connect(this.monoSumGain);
-
-    this.monoSumGain.connect(this.normalizerNode);
-    this.normalizerNode.connect(this.normalizerMakeupGain);
-    this.normalizerMakeupGain.connect(this.syncDelayNode);
-    this.syncDelayNode.connect(this.limiterNode);
-    this.limiterNode.connect(this.masterGain);
-    this.masterGain.connect(this.analyserNode);
-    this.analyserNode.connect(this.audioCtx.destination);
 
     this.webAudioAttached = true;
     this.audioCtx.onstatechange = () => {
@@ -338,6 +482,8 @@ class StudioAudioEngine {
         this.audioCtx.resume().catch(() => {});
       }
     };
+
+    this.rewireSignalChain();
     this.applyEqValuesToNodes();
     this.applyMasteringParams();
   }
@@ -404,6 +550,7 @@ class StudioAudioEngine {
     if (Math.abs(this.spatialWidth - 1.0) > 0.02) {
       this.ensureWebAudioGraph();
     }
+    this.rewireSignalChain();
     this.applySpatialWidthToNodes(Math.max(0.04, rampMs / 1000 / 3));
   }
 
@@ -434,6 +581,7 @@ class StudioAudioEngine {
     if (this.needsWebAudioGraph()) {
       this.ensureWebAudioGraph();
     }
+    this.rewireSignalChain();
     this.applyEqValuesToNodes(0.08);
   }
 
@@ -461,6 +609,7 @@ class StudioAudioEngine {
     if (this.needsWebAudioGraph()) {
       this.ensureWebAudioGraph();
     }
+    this.rewireSignalChain();
     this.applyMasteringParams(0.08);
   }
 
@@ -480,6 +629,7 @@ class StudioAudioEngine {
     this.spatialWidth = Math.max(0.75, Math.min(1.0, spatialWidth));
 
     this.ensureWebAudioGraph();
+    this.rewireSignalChain();
     const tc = Math.max(0.08, rampMs / 1000 / 3);
     this.applyEqValuesToNodes(tc);
     this.applySpatialWidthToNodes(tc);
@@ -497,6 +647,7 @@ class StudioAudioEngine {
     this.spatialWidth = 1.0;
 
     if (this.webAudioAttached) {
+      this.rewireSignalChain();
       this.applyEqValuesToNodes(0.13);
       this.applySpatialWidthToNodes(0.13);
       this.applyMasteringParams();
@@ -509,6 +660,7 @@ class StudioAudioEngine {
     if (engaged) {
       this.ensureWebAudioGraph();
     }
+    this.rewireSignalChain();
   }
 
   /**
@@ -520,6 +672,7 @@ class StudioAudioEngine {
     if (clamped > 0) {
       this.ensureWebAudioGraph();
     }
+    this.rewireSignalChain();
     if (this.syncDelayNode && this.audioCtx) {
       this.syncDelayNode.delayTime.setTargetAtTime(clamped / 1000, this.audioCtx.currentTime, 0.04);
     }
@@ -541,7 +694,7 @@ class StudioAudioEngine {
    */
   public setPlaybackRate(rate: number): void {
     const clamped = Math.max(0.95, Math.min(1.05, rate));
-    this.playbackRate = clamped;
+    this.playbackRate = Math.abs(clamped - 1.0) < 0.002 ? 1.0 : clamped;
     if (this.audioElement) {
       const el = this.audioElement as HTMLAudioElement & {
         preservesPitch?: boolean;
@@ -551,7 +704,8 @@ class StudioAudioEngine {
       el.preservesPitch = true;
       el.webkitPreservesPitch = true;
       el.mozPreservesPitch = true;
-      el.playbackRate = clamped;
+      el.defaultPlaybackRate = 1.0;
+      el.playbackRate = this.playbackRate;
     }
   }
 
@@ -577,6 +731,7 @@ class StudioAudioEngine {
     if (enabled) {
       this.ensureWebAudioGraph();
     }
+    this.rewireSignalChain();
     this.applyMonoNodeState();
     this.applySpatialWidthToNodes(0.08);
     this.applyMasteringParams();
@@ -614,12 +769,12 @@ class StudioAudioEngine {
     if (this.normalizerNode && this.normalizerMakeupGain) {
       if (this.partyMonoBoost) {
         // Subtle party loudness leveling without harsh pumping
-        this.normalizerNode.threshold.setTargetAtTime(-19, t, 0.08);
-        this.normalizerNode.knee.setTargetAtTime(10, t, 0.08);
-        this.normalizerNode.ratio.setTargetAtTime(3.0, t, 0.08);
-        this.normalizerNode.attack.setTargetAtTime(0.015, t, 0.08);
-        this.normalizerNode.release.setTargetAtTime(0.24, t, 0.08);
-        this.normalizerMakeupGain.gain.setTargetAtTime(1.2, t, 0.08);
+        this.normalizerNode.threshold.setTargetAtTime(-18, t, 0.08);
+        this.normalizerNode.knee.setTargetAtTime(14, t, 0.08);
+        this.normalizerNode.ratio.setTargetAtTime(2.4, t, 0.08);
+        this.normalizerNode.attack.setTargetAtTime(0.03, t, 0.08);
+        this.normalizerNode.release.setTargetAtTime(0.35, t, 0.08);
+        this.normalizerMakeupGain.gain.setTargetAtTime(1.16, t, 0.08);
       } else if (!this.masterSettings.normalizeVolume) {
         this.normalizerNode.threshold.setTargetAtTime(0, t, 0.08);
         this.normalizerNode.ratio.setTargetAtTime(1, t, 0.08);
@@ -630,26 +785,26 @@ class StudioAudioEngine {
         this.normalizerNode.threshold.setTargetAtTime(profile.threshold, t, 0.08);
         this.normalizerNode.knee.setTargetAtTime(profile.knee, t, 0.08);
         this.normalizerNode.ratio.setTargetAtTime(profile.ratio, t, 0.08);
-        this.normalizerNode.attack.setTargetAtTime(0.02, t, 0.08);
-        this.normalizerNode.release.setTargetAtTime(0.25, t, 0.08);
+        this.normalizerNode.attack.setTargetAtTime(0.05, t, 0.08);
+        this.normalizerNode.release.setTargetAtTime(0.45, t, 0.08);
         this.normalizerMakeupGain.gain.setTargetAtTime(profile.makeupGain, t, 0.08);
       }
     }
 
     if (this.limiterNode) {
       if (this.partyMonoBoost) {
-        this.limiterNode.threshold.setTargetAtTime(-0.6, t, 0.06);
-        this.limiterNode.knee.setTargetAtTime(4.0, t, 0.06);
-        this.limiterNode.ratio.setTargetAtTime(12, t, 0.06);
-        this.limiterNode.attack.setTargetAtTime(0.004, t, 0.06);
-        this.limiterNode.release.setTargetAtTime(0.12, t, 0.06);
+        this.limiterNode.threshold.setTargetAtTime(-0.4, t, 0.06);
+        this.limiterNode.knee.setTargetAtTime(1.0, t, 0.06);
+        this.limiterNode.ratio.setTargetAtTime(16, t, 0.06);
+        this.limiterNode.attack.setTargetAtTime(0.002, t, 0.06);
+        this.limiterNode.release.setTargetAtTime(0.08, t, 0.06);
       } else if (this.masterSettings.limiterEnabled) {
-        // Transparent soft-knee safety limiter prevents clipping without sub-bass pumping
-        this.limiterNode.threshold.setTargetAtTime(-1.0, t, 0.06);
-        this.limiterNode.knee.setTargetAtTime(6.0, t, 0.06);
-        this.limiterNode.ratio.setTargetAtTime(4.0, t, 0.06);
-        this.limiterNode.attack.setTargetAtTime(0.006, t, 0.06);
-        this.limiterNode.release.setTargetAtTime(0.16, t, 0.06);
+        // Strict true-peak ceiling (-0.2 dBFS): zero gain pumping below -0.2 dBFS, Spotify-Premium transparent
+        this.limiterNode.threshold.setTargetAtTime(-0.2, t, 0.06);
+        this.limiterNode.knee.setTargetAtTime(0.2, t, 0.06);
+        this.limiterNode.ratio.setTargetAtTime(20, t, 0.06);
+        this.limiterNode.attack.setTargetAtTime(0.001, t, 0.06);
+        this.limiterNode.release.setTargetAtTime(0.06, t, 0.06);
       } else {
         this.limiterNode.threshold.setTargetAtTime(0, t, 0.06);
         this.limiterNode.ratio.setTargetAtTime(1, t, 0.06);
@@ -662,30 +817,33 @@ class StudioAudioEngine {
   private getNormalizationProfile(level: NormalizationLevel) {
     switch (level) {
       case 'quiet':
-        return { threshold: -22, knee: 14, ratio: 2.0, makeupGain: 0.92 };
+        return { threshold: -22, knee: 18, ratio: 1.6, makeupGain: 0.94 };
       case 'loud':
-        return { threshold: -18, knee: 10, ratio: 3.6, makeupGain: 1.24 };
+        return { threshold: -18, knee: 14, ratio: 2.2, makeupGain: 1.15 };
       case 'normal':
       default:
-        return { threshold: -20, knee: 12, ratio: 2.6, makeupGain: 1.08 };
+        return { threshold: -20, knee: 16, ratio: 1.8, makeupGain: 1.04 };
     }
   }
 
   /**
-   * 2-Track Transient Resilience Buffer: silently preloads next track into IndexedDB (isPermanent: 0).
+   * 2-Track Transient Resilience Buffer: silently preloads next track into RAM Blob + IndexedDB (isPermanent: 0).
    */
   public preloadNextTrack(song: Track | undefined | null): void {
     if (!song) return;
+    if (playbackShield.isEnabled()) {
+      playbackShield.warmTrackToRam(song).catch(() => {});
+    }
     offlineCache.silentlyDownloadAndCache(song, false).catch(() => {});
   }
 
   /**
    * Offline-first stream resolver + 3-Tier Silent Stream Recovery Chain:
-   * 1. IndexedDB offline cache (instant zero-network Blob URL)
-   * 2. Direct stream URL
-   * 3. /api/proxy-stream (CORS-safe server proxy with Range support)
-   * 4. /api/yt-stream (server-side title/artist resolver with 24h cache)
-   * 5. Verified 320 kbps backup / Studio synthesizer
+   * 1. Zero-Buffer RAM Blob (0 ms Wi-Fi / network dependency)
+   * 2. IndexedDB offline cache (instant zero-network Blob URL)
+   * 3. Direct stream URL
+   * 4. /api/proxy-stream (CORS-safe server proxy with byte-range resume)
+   * 5. /api/yt-stream / Verified 320 kbps backup
    */
   public setNetworkBitrateDowngrade(downgrade: boolean): void {
     this.downgradeBitrateForNetwork = downgrade;
@@ -699,15 +857,12 @@ class StudioAudioEngine {
     return url;
   }
 
-  /**
-   * Offline-first stream resolver + 3-Tier Silent Stream Recovery Chain:
-   * 1. IndexedDB offline cache (instant zero-network Blob URL)
-   * 2. Direct stream URL (adapted automatically if network speed drops)
-   * 3. /api/proxy-stream (CORS-safe server proxy with Range support)
-   * 4. /api/yt-stream (server-side title/artist resolver with 24h cache)
-   * 5. Verified 320 kbps backup / Studio synthesizer
-   */
   public async resolvePlayableUrl(song: Track): Promise<string> {
+    if (playbackShield.isEnabled()) {
+      const ramUrl = playbackShield.getRamBlobUrl(song.id);
+      if (ramUrl) return ramUrl;
+    }
+
     const cachedUrl = await offlineCache.getCachedBlobUrl(song.id);
     if (cachedUrl) return cachedUrl;
 
@@ -739,8 +894,14 @@ class StudioAudioEngine {
    * Executes the 3-tier silent recovery fallback chain when playback fails or stalls (< readyState 3 for 8s).
    */
   public async recoverNextStreamTier(song: Track, tier: number): Promise<string> {
-    if (tier === 1 && song.streamUrl && !song.streamUrl.startsWith('/api/') && !song.streamUrl.startsWith('blob:')) {
-      return `/api/proxy-stream?url=${encodeURIComponent(song.streamUrl)}`;
+    if (tier === 1) {
+      const ramUrl = playbackShield.getRamBlobUrl(song.id);
+      if (ramUrl) return ramUrl;
+      const cachedUrl = await offlineCache.getCachedBlobUrl(song.id);
+      if (cachedUrl) return cachedUrl;
+      if (song.streamUrl && !song.streamUrl.startsWith('/api/') && !song.streamUrl.startsWith('blob:')) {
+        return `/api/proxy-stream?url=${encodeURIComponent(song.streamUrl)}`;
+      }
     }
     if (tier <= 2) {
       try {

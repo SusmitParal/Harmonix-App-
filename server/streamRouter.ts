@@ -144,19 +144,29 @@ streamRouter.get('/proxy-stream', async (req: Request, res: Response) => {
       return;
     }
 
-    const reader = upstream.body.getReader();
-    let clientClosed = false;
+    const baseRangeStart = (() => {
+      if (typeof rangeHeader === 'string') {
+        const m = rangeHeader.match(/bytes=(\d+)-/i);
+        if (m) return parseInt(m[1], 10) || 0;
+      }
+      return 0;
+    })();
 
+    let clientClosed = false;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     req.on('close', () => {
       clientClosed = true;
-      reader.cancel().catch(() => {});
+      activeReader?.cancel().catch(() => {});
     });
 
-    try {
+    const pumpStream = async (reader: ReadableStreamDefaultReader<Uint8Array>): Promise<number> => {
+      activeReader = reader;
+      let streamed = 0;
       while (!clientClosed && !res.writableEnded) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value && !res.writableEnded) {
+        if (value && value.byteLength > 0 && !res.writableEnded) {
+          streamed += value.byteLength;
           const canContinue = res.write(Buffer.from(value));
           if (!canContinue) {
             await new Promise<void>((resolve) => {
@@ -171,13 +181,54 @@ streamRouter.get('/proxy-stream', async (req: Request, res: Response) => {
           }
         }
       }
-      if (!clientClosed && !res.writableEnded) {
-        res.end();
-      }
+      return streamed;
+    };
+
+    const totalExpected = contentLength ? parseInt(contentLength, 10) : 0;
+    let bytesSent = 0;
+
+    try {
+      bytesSent += await pumpStream(upstream.body.getReader());
     } catch {
-      if (!res.writableEnded) {
-        res.end();
+      // Attempt seamless mid-stream byte-range resume if upstream dropped early
+    }
+
+    // Automatic byte-range resume (up to 3 attempts) if upstream CDN closed early before full length
+    let resumeAttempt = 0;
+    while (
+      !clientClosed &&
+      !res.writableEnded &&
+      totalExpected > 0 &&
+      bytesSent > 0 &&
+      bytesSent < totalExpected &&
+      resumeAttempt < 3
+    ) {
+      resumeAttempt++;
+      try {
+        const resumeOffset = baseRangeStart + bytesSent;
+        const retryCtrl = new AbortController();
+        const retryTimeout = setTimeout(() => retryCtrl.abort(), 12000);
+        const retryUpstream = await fetch(targetUrl, {
+          headers: {
+            ...headers,
+            Range: `bytes=${resumeOffset}-`,
+          },
+          redirect: 'follow',
+          signal: retryCtrl.signal,
+        });
+        clearTimeout(retryTimeout);
+        if ((retryUpstream.status === 206 || retryUpstream.status === 200) && retryUpstream.body) {
+          bytesSent += await pumpStream(retryUpstream.body.getReader());
+        } else {
+          break;
+        }
+      } catch {
+        // retry next attempt
       }
+    }
+
+    if (!clientClosed && !res.writableEnded) {
+      res.end();
     }
   } catch (err: any) {
     if (!res.headersSent) {

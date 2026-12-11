@@ -375,9 +375,9 @@ class AdaptiveSoundEngine {
       const nav = navigator as Navigator & { connection?: NetworkInformationLike };
       const conn = nav.connection;
       if (!conn) return;
-      const slowType = conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g' || conn.effectiveType === '3g';
-      const lowDownlink = typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.5;
-      audioEngine.setNetworkBitrateDowngrade(Boolean(conn.saveData || slowType || lowDownlink));
+      const verySlowType = conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g';
+      const veryLowDownlink = typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 0.6;
+      audioEngine.setNetworkBitrateDowngrade(Boolean(conn.saveData || verySlowType || veryLowDownlink));
     };
 
     const onWaiting = () => {
@@ -387,7 +387,7 @@ class AdaptiveSoundEngine {
         if (!audioEl.paused && audioEl.readyState < 3 && this.enabled) {
           audioEngine.setNetworkBitrateDowngrade(true);
         }
-      }, 1800);
+      }, 3200);
     };
 
     const onHealthyPlayback = () => {

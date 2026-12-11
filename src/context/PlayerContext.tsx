@@ -6,6 +6,7 @@ import { CURATED_PARTY100_TRACKS, CURATED_TRIP100_TRACKS } from '../services/cur
 import { CURATED_CATALOG, isFullLengthStreamUrl, musicApiService } from '../services/musicApiService';
 import { offlineCache, silentlyDownloadAndCache } from '../services/offlineCache';
 import { partySyncService } from '../services/partySyncService';
+import { playbackShield, PlaybackShieldSnapshot, WifiLatencyBypassMode } from '../services/playbackShield';
 import { silentAudioEngines } from '../services/SilentAudioEngines';
 import { studioAudioSynthesizer } from '../services/studioAudioSynthesizer';
 import { getWeatherVibe, WeatherVibeContext } from '../services/weatherService';
@@ -112,6 +113,13 @@ interface PlayerContextType {
   autopilotEnabled: boolean;
   setAutopilotEnabled: (enabled: boolean) => void;
   autopilotYieldedForTrack: boolean;
+
+  // Playback Shield & Wi-Fi Latency Bypass
+  playbackShieldState: PlaybackShieldSnapshot;
+  setShieldEnabled: (enabled: boolean) => void;
+  setWifiLatencyBypass: (mode: WifiLatencyBypassMode) => void;
+  requestShieldPermissions: () => Promise<void>;
+  measureWifiLatency: () => Promise<void>;
 
   // Silent context engines (read cleanly when needed without UI clutter)
   heartRateBpm: number;
@@ -538,6 +546,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [masterSettings, setMasterSettingsState] = useState<AudioMasterSettings>(audioEngine.masterSettings);
   const [autopilotEnabled, setAutopilotEnabledState] = useState<boolean>(() => adaptiveAudioEngine.isEnabled());
   const [autopilotYieldedForTrack, setAutopilotYieldedForTrack] = useState<boolean>(false);
+  const [playbackShieldState, setPlaybackShieldState] = useState<PlaybackShieldSnapshot>(() =>
+    playbackShield.getSnapshot()
+  );
+  const lastMediaPositionSyncRef = useRef<number>(0);
+  const isHotSwappingRamRef = useRef<boolean>(false);
   const [audioQuality, setAudioQualityState] = useState<AudioQualityTier>(() => {
     try {
       return (localStorage.getItem(STORAGE_KEY_QUALITY) as AudioQualityTier) || '320k';
@@ -709,8 +722,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
-  // Initialize Audio Engine, restore volume, & attach Adaptive Sound Autopilot
+  // Initialize Audio Engine, restore volume, attach Adaptive Sound Autopilot & Wi-Fi Latency Shield
   useEffect(() => {
+    const unsubShield = playbackShield.subscribe(setPlaybackShieldState);
+    const stopLatencyProbe = playbackShield.startLatencyMonitor();
+
     adaptiveAudioEngine.registerSyncCallbacks({
       onDspSync: ({ eq, master }) => {
         setEqSettingsState(eq);
@@ -721,21 +737,38 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       },
     });
 
+    let cleanupMonitor: (() => void) | undefined;
     if (audioRef.current) {
       const initialVol = isMutedRef.current ? 0 : volumeRef.current;
       audioRef.current.volume = initialVol;
       audioEngine.setVolume(initialVol);
       audioEngine.initialize(audioRef.current);
-      const cleanupMonitor = adaptiveAudioEngine.attachStreamHealthMonitor(audioRef.current, () => {
+      cleanupMonitor = adaptiveAudioEngine.attachStreamHealthMonitor(audioRef.current, () => {
         if (priorityQueueRef.current.length > 0) return priorityQueueRef.current[0];
         const q = queueRef.current;
         if (q.length === 0) return null;
         if (queueIndexRef.current + 1 < q.length) return q[queueIndexRef.current + 1];
         return repeatModeRef.current === 'all' ? q[0] : null;
       });
-      return cleanupMonitor;
     }
+
+    return () => {
+      unsubShield();
+      stopLatencyProbe();
+      cleanupMonitor?.();
+      playbackShield.releaseWakeLock().catch(() => {});
+    };
   }, []);
+
+  // Keep Wake Lock active whenever music should play so mobile OS multitasking never sleeps the audio thread
+  useEffect(() => {
+    playbackShield.setActiveTrackId(currentTrack?.id ?? null);
+    if (isPlaying && playbackShield.isEnabled()) {
+      playbackShield.acquireWakeLock().catch(() => {});
+    } else {
+      playbackShield.releaseWakeLock().catch(() => {});
+    }
+  }, [currentTrack?.id, isPlaying]);
 
   // Persist session whenever queue, track, volume, or mute updates, and immediately on pagehide/beforeunload/tab hide
   useEffect(() => {
@@ -814,6 +847,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               targetEl.addEventListener('loadedmetadata', applyPendingSeek, { once: true });
             }
           }
+        }
+        if (playbackShield.isEnabled() && !url.startsWith('blob:')) {
+          playbackShield.warmTrackToRam(currentTrack).catch(() => {});
         }
       })
       .catch(() => {});
@@ -963,6 +999,86 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   }, [volume]);
 
+  const getBufferedAheadSec = useCallback((el: HTMLAudioElement): number => {
+    try {
+      const pos = el.currentTime || 0;
+      for (let i = 0; i < el.buffered.length; i++) {
+        if (pos >= el.buffered.start(i) - 0.25 && pos <= el.buffered.end(i)) {
+          return Math.max(0, el.buffered.end(i) - pos);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return 0;
+  }, []);
+
+  /**
+   * Seamlessly hot-swaps a live HTTP stream onto a 100%-downloaded local RAM Blob URL at exact currentTime
+   * when Wi-Fi jitter or buffer drain threatens playback continuity.
+   */
+  const hotSwapToRamBlobIfNeeded = useCallback(
+    async (track: Track, forceSwap = false): Promise<boolean> => {
+      const el = audioRef.current;
+      if (!el || isHotSwappingRamRef.current || el.ended) return false;
+      if (!playbackShield.isEnabled()) return false;
+      if (el.src && el.src.startsWith('blob:')) return false;
+      if (currentTrackRef.current?.id !== track.id) return false;
+
+      const ramUrl = playbackShield.getRamBlobUrl(track.id);
+      if (!ramUrl) return false;
+
+      const ahead = getBufferedAheadSec(el);
+      const bypassThresholdSec = playbackShield.getBypassLeadSeconds() + 1.25;
+      if (!forceSwap && el.readyState >= 3 && ahead > bypassThresholdSec) {
+        return false;
+      }
+
+      isHotSwappingRamRef.current = true;
+      const wasPlaying = shouldBePlayingRef.current || !el.paused;
+      const exactPos = Number.isFinite(el.currentTime) ? el.currentTime : currentTimeRef.current;
+
+      try {
+        el.src = ramUrl;
+        el.playbackRate = audioEngine.getPlaybackRate();
+
+        await new Promise<void>((resolve) => {
+          if (el.readyState >= 1) {
+            resolve();
+            return;
+          }
+          const done = () => {
+            clearTimeout(metaTimer);
+            el.removeEventListener('loadedmetadata', done);
+            resolve();
+          };
+          const metaTimer = setTimeout(done, 1500);
+          el.addEventListener('loadedmetadata', done, { once: true });
+        });
+
+        if (exactPos > 0 && (!Number.isFinite(el.duration) || exactPos < el.duration - 0.5)) {
+          try {
+            el.currentTime = exactPos;
+          } catch {
+            // ignore
+          }
+        }
+
+        if (wasPlaying) {
+          await audioEngine.ensureAudioContext();
+          await el.play();
+          setIsPlaying(true);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        isHotSwappingRamRef.current = false;
+      }
+    },
+    [getBufferedAheadSec]
+  );
+
   const startAudioPlayback = useCallback(
     async (track: Track, startOffsetSec = 0, upcomingTrack?: Track | null) => {
       const el = audioRef.current;
@@ -978,6 +1094,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearStallTimer();
       clearAutoResumeTimer();
 
+      playbackShield.setActiveTrackId(track.id);
       currentTrackRef.current = track;
       setCurrentTrack(track);
       durationRef.current = track.duration || 210;
@@ -994,7 +1111,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const playbackUrl = await audioEngine.resolvePlayableUrl(track);
         el.src = playbackUrl;
         clearAutoResumeTimer();
-        el.playbackRate = audioEngine.getPlaybackRate();
+        audioEngine.setPlaybackRate(1.0);
+
+        if (playbackShield.isEnabled() && !playbackUrl.startsWith('blob:')) {
+          playbackShield
+            .warmTrackToRam(track)
+            .then((blobUrl) => {
+              if (blobUrl && currentTrackRef.current?.id === track.id) {
+                hotSwapToRamBlobIfNeeded(track, false).catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
 
         if (safeOffset > 0) {
           await new Promise<void>((resolve) => {
@@ -1025,10 +1153,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         try {
           await el.play();
           setIsPlaying(true);
+          playbackShield.acquireWakeLock().catch(() => {});
           adaptiveAudioEngine.onTrackStarted(track);
         } catch {
           const ok = await recoverStreamAtPosition(track, safeOffset);
           if (ok) {
+            playbackShield.acquireWakeLock().catch(() => {});
             adaptiveAudioEngine.onTrackStarted(track);
           } else {
             throw new Error('Primary and recovery tiers failed');
@@ -1054,6 +1184,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       armStallRecovery,
       clearAutoResumeTimer,
       clearStallTimer,
+      hotSwapToRamBlobIfNeeded,
       persistPlaybackSession,
       recordHistory,
       recoverStreamAtPosition,
@@ -1953,6 +2084,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const resetAudioToBypass = useCallback(() => {
     adaptiveAudioEngine.notifyManualOverride(currentTrackRef.current?.id);
+    audioEngine.setSyncLatency(0);
     audioEngine.applyEqPreset('Flat');
     audioEngine.updateMasterSettings({
       normalizeVolume: false,
@@ -2005,6 +2137,45 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     },
     [showToast]
   );
+
+  const setShieldEnabled = useCallback(
+    (enabled: boolean) => {
+      playbackShield.setEnabled(enabled);
+      if (enabled && currentTrackRef.current) {
+        playbackShield.warmTrackToRam(currentTrackRef.current).catch(() => {});
+      }
+      showToast(enabled ? 'Zero-Buffer RAM Shield enabled' : 'Zero-Buffer RAM Shield disabled');
+    },
+    [showToast]
+  );
+
+  const setWifiLatencyBypass = useCallback(
+    (mode: WifiLatencyBypassMode) => {
+      playbackShield.setWifiLatencyBypass(mode);
+      showToast(
+        mode === 'auto'
+          ? 'Wi-Fi Latency Bypass set to Auto'
+          : `Wi-Fi Latency Bypass set to ${mode}ms`
+      );
+    },
+    [showToast]
+  );
+
+  const requestShieldPermissions = useCallback(async () => {
+    const res = await playbackShield.requestPlaybackPermissions();
+    if (res.storagePersisted && (res.notifications === 'granted' || res.notifications === 'unsupported')) {
+      showToast('Background & Persistent Storage protections active');
+    } else if (res.storagePersisted) {
+      showToast('Persistent Storage locked · enable Notifications for max background priority');
+    } else {
+      showToast('Permissions updated · keep battery optimization unrestricted for background play');
+    }
+  }, [showToast]);
+
+  const measureWifiLatency = useCallback(async () => {
+    const res = await playbackShield.measureWifiLatency();
+    showToast(`Wi-Fi Latency: ${res.latencyMs}ms (Jitter ±${res.jitterMs}ms)`);
+  }, [showToast]);
 
   const openQrShareForTrack = useCallback((track: Track) => {
     trackMapRef.current.set(track.id, track);
@@ -2084,11 +2255,35 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (Number.isFinite(el.duration) && el.duration > 0) {
         durationRef.current = el.duration;
         setDuration(el.duration);
+        if (
+          'mediaSession' in navigator &&
+          typeof navigator.mediaSession.setPositionState === 'function' &&
+          !el.paused &&
+          Date.now() - lastMediaPositionSyncRef.current >= 5000
+        ) {
+          lastMediaPositionSyncRef.current = Date.now();
+          try {
+            navigator.mediaSession.setPositionState({
+              duration: el.duration,
+              playbackRate: el.playbackRate || 1,
+              position: Math.min(pos, el.duration),
+            });
+          } catch {
+            // ignore
+          }
+        }
       }
       if (el.readyState >= 3 && !el.paused) {
         clearStallTimer();
         if (pendingResumeTimeRef.current !== null && pos >= 0.5) {
           pendingResumeTimeRef.current = null;
+        }
+      }
+      if (!el.paused && playbackShield.isEnabled() && currentTrackRef.current && !el.src.startsWith('blob:')) {
+        const ahead = getBufferedAheadSec(el);
+        const bypassSec = playbackShield.getBypassLeadSeconds() + 1.0;
+        if (ahead < bypassSec && playbackShield.getRamBlobUrl(currentTrackRef.current.id)) {
+          hotSwapToRamBlobIfNeeded(currentTrackRef.current, true).catch(() => {});
         }
       }
       if (!el.paused && Date.now() - lastSessionSaveAtRef.current >= 2000) {
@@ -2110,6 +2305,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const track = currentTrackRef.current;
       if (!track || el.ended) return;
       if (shouldBePlayingRef.current && !partySyncService.getSnapshot().inRoom) {
+        if (playbackShield.isEnabled() && playbackShield.getRamBlobUrl(track.id) && !el.src.startsWith('blob:')) {
+          hotSwapToRamBlobIfNeeded(track, true).catch(() => {});
+        }
         armStallRecovery(track);
       }
     };
@@ -2118,7 +2316,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (
         shouldBePlayingRef.current &&
         !el.ended &&
-        !partySyncService.getSnapshot().inRoom
+        !partySyncService.getSnapshot().inRoom &&
+        !isHotSwappingRamRef.current
       ) {
         // Unexpected mid-song pause caused by browser focus/buffer/AudioContext hiccup -> auto-resume
         clearAutoResumeTimer();
@@ -2128,10 +2327,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             el.paused &&
             !el.ended &&
             !partySyncService.getSnapshot().inRoom &&
-            !isRecoveringStreamRef.current
+            !isRecoveringStreamRef.current &&
+            !isHotSwappingRamRef.current
           ) {
             try {
               await audioEngine.ensureAudioContext();
+              const activeTrack = currentTrackRef.current;
+              if (activeTrack && playbackShield.isEnabled() && !el.src.startsWith('blob:')) {
+                const swapped = await hotSwapToRamBlobIfNeeded(activeTrack, true);
+                if (swapped) return;
+              }
               await el.play();
               setIsPlaying(true);
             } catch {
@@ -2141,29 +2346,32 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }
             }
           }
-        }, 180);
+        }, 160);
         return;
       }
-      setIsPlaying(false);
-      if (!el.ended) {
-        const pos =
-          pendingResumeTimeRef.current !== null
-            ? pendingResumeTimeRef.current
-            : el.readyState >= 1 && Number.isFinite(el.currentTime)
-              ? el.currentTime
-              : currentTimeRef.current;
-        persistPlaybackSession(pos);
+      if (!isHotSwappingRamRef.current) {
+        setIsPlaying(false);
+        if (!el.ended) {
+          const pos =
+            pendingResumeTimeRef.current !== null
+              ? pendingResumeTimeRef.current
+              : el.readyState >= 1 && Number.isFinite(el.currentTime)
+                ? el.currentTime
+                : currentTimeRef.current;
+          persistPlaybackSession(pos);
+        }
       }
     };
 
     const onVisibilityOrFocus = () => {
+      playbackShield.handleVisibilityForWakeLock();
       if (
         shouldBePlayingRef.current &&
         !el.ended &&
         !partySyncService.getSnapshot().inRoom
       ) {
         audioEngine.ensureAudioContext().catch(() => {});
-        if (el.paused && !isRecoveringStreamRef.current) {
+        if (el.paused && !isRecoveringStreamRef.current && !isHotSwappingRamRef.current) {
           el.play().catch(() => {});
         }
       }
@@ -2239,6 +2447,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     armStallRecovery,
     clearAutoResumeTimer,
     clearStallTimer,
+    getBufferedAheadSec,
+    hotSwapToRamBlobIfNeeded,
     nextTrack,
     persistPlaybackSession,
     recoverStreamAtPosition,
@@ -2332,6 +2542,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         autopilotEnabled,
         setAutopilotEnabled,
         autopilotYieldedForTrack,
+
+        playbackShieldState,
+        setShieldEnabled,
+        setWifiLatencyBypass,
+        requestShieldPermissions,
+        measureWifiLatency,
 
         heartRateBpm,
         weatherVibe,

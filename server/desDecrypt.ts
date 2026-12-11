@@ -238,8 +238,6 @@ export function buildDownloadUrls(decryptedUrl: string, supports320kbps: boolean
   if (!decryptedUrl || decryptedUrl.includes('preview.saavncdn.com')) return [];
 
   const qualities: Array<{ id: string; quality: string }> = [
-    { id: '_12', quality: '12kbps' },
-    { id: '_48', quality: '48kbps' },
     { id: '_96', quality: '96kbps' },
     { id: '_160', quality: '160kbps' },
     ...(supports320kbps ? [{ id: '_320', quality: '320kbps' }] : []),

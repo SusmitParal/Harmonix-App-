@@ -409,6 +409,12 @@ class MusicApiService {
       return { url: '', bitrateLabel: '320 kbps High-Res' };
     }
 
+    const parseKbps = (q: any): number => {
+      const m = String(q?.quality || '').match(/(\d+)/);
+      return m ? parseInt(m[1], 10) : 0;
+    };
+    const sorted = [...valid].sort((a, b) => parseKbps(b) - parseKbps(a));
+
     let preferredQuality = '320kbps';
     try {
       const pref = localStorage.getItem(STORAGE_KEY_QUALITY) || '320k';
@@ -418,8 +424,8 @@ class MusicApiService {
       // default 320kbps
     }
 
-    const match = valid.find((d) => String(d.quality || '').toLowerCase() === preferredQuality);
-    const chosen = match || valid[valid.length - 1];
+    const match = sorted.find((d) => String(d.quality || '').toLowerCase() === preferredQuality);
+    const chosen = match || sorted[0];
     const url = (chosen.url || chosen.link || '').replace(/^http:\/\//i, 'https://');
     const bitrateLabel = chosen.quality ? `${chosen.quality} AAC` : '320 kbps High-Res';
 

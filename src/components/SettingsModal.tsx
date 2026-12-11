@@ -1,17 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   AudioLines,
   Database,
   Infinity as InfinityIcon,
   Moon,
+  ShieldCheck,
   Sun,
   Trash2,
   Volume2,
+  Wifi,
   X,
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 import { cacheService } from '../services/cacheService';
 import { clearCache } from '../services/offlineCache';
+import { WifiLatencyBypassMode } from '../services/playbackShield';
 import { AudioQualityTier } from '../types/music';
 
 export const SettingsModal: React.FC = () => {
@@ -28,6 +32,11 @@ export const SettingsModal: React.FC = () => {
     setAutopilotEnabled,
     endlessQueueEnabled,
     setEndlessQueueEnabled,
+    playbackShieldState,
+    setShieldEnabled,
+    setWifiLatencyBypass,
+    requestShieldPermissions,
+    measureWifiLatency,
   } = usePlayer();
 
   const [cacheStats, setCacheStats] = useState<{ trackCount: number; totalMB: string }>({
@@ -160,6 +169,109 @@ export const SettingsModal: React.FC = () => {
                 }`}
               />
             </button>
+          </div>
+
+          {/* Zero-Buffer RAM Shield & Wi-Fi Latency Bypass */}
+          <div className="p-3.5 rounded-2xl border bg-[#E0F7F9]/60 dark:bg-white/5 border-[#B2EBF2] dark:border-white/10 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold">Zero-Buffer RAM Shield</p>
+                  <p className="text-[11px] opacity-75 leading-snug mt-0.5">
+                    Locks tracks in local RAM so app switching, Wi-Fi drops, or buffering cannot pause or glitch audio
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={playbackShieldState.shieldEnabled}
+                aria-label="Zero-Buffer RAM Shield"
+                onClick={() => setShieldEnabled(!playbackShieldState.shieldEnabled)}
+                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  playbackShieldState.shieldEnabled
+                    ? 'bg-gradient-to-r from-[#26c6da] to-[#00897B] dark:from-[#d946ef] dark:to-[#22d3ee]'
+                    : 'bg-black/20 dark:bg-white/15'
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                    playbackShieldState.shieldEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {playbackShieldState.shieldEnabled && (
+              <>
+                <div className="pt-2 border-t border-[#B2EBF2]/70 dark:border-white/10 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                      <Wifi className="w-3.5 h-3.5 text-[#00897B] dark:text-[#22d3ee]" />
+                      <span>Wi-Fi Latency Bypass</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => measureWifiLatency()}
+                      className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-lg bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15"
+                    >
+                      <Activity className="w-3 h-3 text-emerald-500" />
+                      <span>
+                        {playbackShieldState.wifiLatencyMs > 0
+                          ? `${playbackShieldState.wifiLatencyMs}ms (±${playbackShieldState.jitterMs}ms)`
+                          : 'Test Wi-Fi'}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto' },
+                        { id: 800, label: '800ms' },
+                        { id: 1500, label: '1.5s' },
+                        { id: 3000, label: '3.0s' },
+                      ] as { id: WifiLatencyBypassMode; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={String(opt.id)}
+                        type="button"
+                        onClick={() => setWifiLatencyBypass(opt.id)}
+                        className={`py-1.5 px-2 rounded-xl border text-[11px] font-bold transition-all ${
+                          playbackShieldState.wifiLatencyBypass === opt.id
+                            ? 'bg-[#26c6da] dark:bg-[#d946ef] text-white border-transparent'
+                            : 'bg-black/5 dark:bg-white/5 border-[#B2EBF2] dark:border-white/10'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-[#B2EBF2]/70 dark:border-white/10 flex items-center justify-between gap-2">
+                  <div className="text-[10px] font-mono opacity-80 space-y-0.5">
+                    <p>
+                      RAM Cached: {playbackShieldState.ramLockedTrackIds.length} track
+                      {playbackShieldState.ramLockedTrackIds.length === 1 ? '' : 's'} · Bypass{' '}
+                      {playbackShieldState.effectiveBypassMs}ms
+                    </p>
+                    <p>
+                      Storage: {playbackShieldState.storagePersisted ? 'Persistent' : 'Standard'} · Background:{' '}
+                      {playbackShieldState.notificationsPermission === 'granted' ? 'Priority' : 'Ask Needed'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => requestShieldPermissions()}
+                    className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-white bg-gradient-to-r from-emerald-500 to-teal-600 shrink-0"
+                  >
+                    Grant Access
+                  </button>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Offline Cache Storage + CLEAR OFFLINE CACHE */}
